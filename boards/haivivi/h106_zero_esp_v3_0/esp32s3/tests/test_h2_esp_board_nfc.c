@@ -12,7 +12,7 @@ static const uint8_t command[] = {1u, 2u};
 static const uint8_t ndef[] = {3u, 4u, 5u};
 static const h2_pal_nfc_data_read_t* reservation;
 static h2_pal_result_t exchange_result, finish_result;
-static unsigned prepares, exchanges, finishes, direct_writes;
+static unsigned prepares, exchanges, finishes, ndef_commits, direct_writes;
 static unsigned bus_calls, init_calls, deinit_calls, scans, reads, writes;
 static h2_pal_result_t init_result = H2_PAL_OK;
 static int bus_storage, device_storage;
@@ -110,6 +110,7 @@ static h2_pal_result_t finish_card(void* user, h2_pal_periph_id_t id,
   assert(h2_pal_nfc_scan_nfc_reader(h2_esp_board_nfc_api(), id, &scan_result) ==
          H2_PAL_ERR_BUSY);
   ++finishes;
+  if (bytes != NULL) ++ndef_commits;
   reservation = NULL;
   return finish_result;
 }
@@ -380,8 +381,6 @@ static void test_reader_session(void) {
   assert(session->exchange(session->user, reader_id, &data, command,
                            sizeof(command), 19u, reply, sizeof(reply),
                            &result) == H2_PAL_ERR_UNSUPPORTED);
-  assert(h2_pal_nfc_finish_ndef_write(nfc, reader_id, &data, NULL, 0u) ==
-         H2_PAL_ERR_UNSUPPORTED);
   assert(h2_pal_nfc_write_nfc_data(nfc, reader_id, uid, sizeof(uid),
                                    H2_PAL_NFC_DATA_NDEF, ndef,
                                    sizeof(ndef)) == H2_PAL_ERR_UNSUPPORTED);
@@ -400,8 +399,43 @@ static void test_reader_session(void) {
          H2_PAL_ERR_UNSUPPORTED);
 }
 
+static void test_finish_after_disabling(bool write) {
+  const h2_pal_nfc_api_t* nfc = h2_esp_board_nfc_api();
+  const h2_pal_nfc_reader_session_api_t* session =
+      h2_esp_board_nfc_session_api();
+  h2_pal_nfc_data_read_t data = {0};
+  h2_pal_nfc_scan_t scan_result = {0};
+  h2_pal_result_t select_result = H2_PAL_OK;
+  const unsigned before_finishes = finishes, before_commits = ndef_commits;
+  const unsigned before_deinit = deinit_calls;
+  h2_esp_board_set_nfc_enabled(true);
+  assert(session->prepare(session->user, reader_id, uid, sizeof(uid),
+                          select_card, &select_result, &allocator,
+                          &data) == H2_PAL_OK);
+
+  h2_esp_board_set_nfc_enabled(false);
+  assert(h2_pal_nfc_finish_ndef_write(nfc, reader_id, &data,
+                                      write ? ndef : NULL,
+                                      write ? sizeof(ndef) : 0u) ==
+         (write ? H2_PAL_ERR_UNSUPPORTED : H2_PAL_OK));
+  assert(finishes == before_finishes + 1u && ndef_commits == before_commits);
+  assert(deinit_calls == before_deinit);
+
+  /* A disabled scan would discard the reservation and hide a missed finish. */
+  h2_esp_board_set_nfc_enabled(true);
+  assert(h2_pal_nfc_scan_nfc_reader(nfc, reader_id, &scan_result) == H2_PAL_OK);
+  assert(h2_pal_nfc_finish_ndef_write(nfc, reader_id, &data, NULL, 0u) ==
+         H2_PAL_ERR_INVALID_STATE);
+  assert(deinit_calls == before_deinit);
+  h2_esp_board_set_nfc_enabled(false);
+  assert(h2_pal_nfc_scan_nfc_reader(nfc, reader_id, &scan_result) ==
+         H2_PAL_ERR_UNSUPPORTED);
+}
+
 int main(void) {
   test_scan_power_policy();
   test_reader_session();
+  test_finish_after_disabling(false);
+  test_finish_after_disabling(true);
   return 0;
 }

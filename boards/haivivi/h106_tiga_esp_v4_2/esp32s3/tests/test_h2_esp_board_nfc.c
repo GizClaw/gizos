@@ -4,12 +4,9 @@
 #include "h2_esp_tiga_board_internal.h"
 #include "h2_esp_nfc_fm175xx.h"
 #include <assert.h>
-const h2_pal_nfc_reader_session_api_t* h2_esp_nfc_fm175xx_session_api(
-    h2_esp_nfc_fm175xx_t* adapter) {
-  (void)adapter;
-  static const h2_pal_nfc_reader_session_api_t api = {0};
-  return &api;
-}
+
+static const h2_pal_nfc_data_read_t* prepared_session;
+static unsigned prepared_writes, finishes;
 static unsigned bus_calls, init_calls, deinit_calls, scans, reads, writes;
 static unsigned nfc_writes;
 static h2_pal_result_t init_result = H2_PAL_OK;
@@ -60,7 +57,7 @@ static h2_pal_result_t scan(void* user, h2_pal_periph_id_t id,
   (void)out;
   ++scans;
   if (probe_scan_busy) probe_busy_write();
-  return H2_PAL_OK;
+  return prepared_session == NULL ? H2_PAL_OK : H2_PAL_ERR_BUSY;
 }
 static h2_pal_result_t read_card(void* user, h2_pal_periph_id_t id,
                                  const uint8_t* uid, uint8_t uid_len,
@@ -93,16 +90,67 @@ static h2_pal_result_t write_card(void* user, h2_pal_periph_id_t id,
              NULL, id, &scan_result) == H2_PAL_ERR_BUSY);
   return write_result;
 }
+
+static h2_pal_result_t select_card(void* user, const uint8_t* uid,
+                                   uint8_t uid_len, const uint8_t header[16],
+                                   h2_pal_nfc_reader_options_t* options) {
+  (void)user;
+  assert(uid != NULL && uid_len == 4u && header != NULL);
+  options->prepare_ndef_write = true;
+  return H2_PAL_OK;
+}
+
+static h2_pal_result_t prepare_session(void* user, h2_pal_periph_id_t id,
+                                       const uint8_t* uid, uint8_t uid_len,
+                                       h2_pal_nfc_reader_select_fn select,
+                                       void* select_user,
+                                       const h2_pal_mem_api_t* allocator,
+                                       h2_pal_nfc_data_read_t* out) {
+  assert(user != NULL && id == H2_TIGA_ESP_NFC_READER_ID);
+  assert(select == select_card && allocator != NULL && out != NULL);
+  if (prepared_session != NULL) return H2_PAL_ERR_BUSY;
+  const uint8_t header[16] = {0};
+  h2_pal_nfc_reader_options_t options = {0};
+  assert(select(select_user, uid, uid_len, header, &options) == H2_PAL_OK);
+  assert(options.prepare_ndef_write);
+  prepared_session = out;
+  return H2_PAL_OK;
+}
+
+static h2_pal_result_t finish_card(void* user, h2_pal_periph_id_t id,
+                                   const h2_pal_nfc_data_read_t* prepared,
+                                   const uint8_t* bytes, size_t length) {
+  (void)user;
+  assert(id == H2_TIGA_ESP_NFC_READER_ID);
+  if (prepared != prepared_session) return H2_PAL_ERR_INVALID_STATE;
+  assert((bytes == NULL) == (length == 0u));
+  if (bytes != NULL) ++prepared_writes;
+  prepared_session = NULL;
+  ++finishes;
+  return H2_PAL_OK;
+}
+
+const h2_pal_nfc_reader_session_api_t* h2_esp_nfc_fm175xx_session_api(
+    h2_esp_nfc_fm175xx_t* adapter) {
+  static h2_pal_nfc_reader_session_api_t api = {.prepare = prepare_session};
+  api.user = adapter;
+  return &api;
+}
+
 const h2_pal_nfc_api_t* h2_esp_nfc_fm175xx_api(h2_esp_nfc_fm175xx_t* adapter) {
   (void)adapter;
-  static const h2_pal_nfc_vtable_t vtable = {.scan_nfc_reader = scan,
-                                             .read_nfc_data = read_card,
-                                             .write_nfc_data = write_card};
+  static const h2_pal_nfc_vtable_t vtable = {
+      .scan_nfc_reader = scan,
+      .read_nfc_data = read_card,
+      .write_nfc_data = write_card,
+      .finish_ndef_write = finish_card,
+  };
   static const h2_pal_nfc_api_t api = {.vtable = &vtable};
   return &api;
 }
 void h2_esp_nfc_fm175xx_deinit(h2_esp_nfc_fm175xx_t* adapter) {
   (void)adapter;
+  prepared_session = NULL;
   ++deinit_calls;
 }
 esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t bus,
@@ -130,6 +178,40 @@ esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t device) {
   assert(device == (i2c_master_dev_handle_t)&device_storage);
   return ESP_OK;
 }
+static void test_finish_after_disabling(bool write) {
+  const h2_pal_periph_id_t id = H2_TIGA_ESP_NFC_READER_ID;
+  const h2_pal_nfc_api_t* nfc = h2_esp_board_nfc_api();
+  const h2_pal_nfc_reader_session_api_t* session =
+      h2_esp_board_nfc_session_api();
+  const h2_pal_mem_api_t allocator = {0};
+  const uint8_t uid[] = {0x42u, 1u, 2u, 3u};
+  const uint8_t ndef[] = {3u, 4u, 5u};
+  h2_pal_nfc_data_read_t data = {0};
+  h2_pal_nfc_scan_t scan_result = {0};
+  const unsigned before_finishes = finishes, before_writes = prepared_writes;
+  const unsigned before_deinit = deinit_calls;
+
+  h2_esp_board_set_nfc_enabled(true);
+  assert(session->prepare(session->user, id, uid, sizeof(uid), select_card,
+                          NULL, &allocator, &data) == H2_PAL_OK);
+  assert(h2_pal_nfc_scan_nfc_reader(nfc, id, &scan_result) == H2_PAL_ERR_BUSY);
+  h2_esp_board_set_nfc_enabled(false);
+  assert(h2_pal_nfc_finish_ndef_write(nfc, id, &data, write ? ndef : NULL,
+                                      write ? sizeof(ndef) : 0u) ==
+         (write ? H2_PAL_ERR_UNSUPPORTED : H2_PAL_OK));
+  assert(finishes == before_finishes + 1u && prepared_writes == before_writes);
+
+  /* No disabled scan or power-down has run to release the reservation. */
+  h2_esp_board_set_nfc_enabled(true);
+  assert(h2_pal_nfc_scan_nfc_reader(nfc, id, &scan_result) == H2_PAL_OK);
+  assert(h2_pal_nfc_finish_ndef_write(nfc, id, &data, NULL, 0u) ==
+         H2_PAL_ERR_INVALID_STATE);
+  assert(deinit_calls == before_deinit);
+  h2_esp_board_set_nfc_enabled(false);
+  assert(h2_pal_nfc_scan_nfc_reader(nfc, id, &scan_result) ==
+         H2_PAL_ERR_UNSUPPORTED);
+}
+
 int main(void) {
   const h2_pal_nfc_api_t* api = h2_esp_board_nfc_api();
   const uint8_t uid[] = {0x42u, 1u, 2u, 3u};
@@ -259,5 +341,7 @@ int main(void) {
                                    H2_PAL_NFC_DATA_NDEF, message,
                                    sizeof(message)) == H2_PAL_OK);
   assert(nfc_writes == before_nfc_writes + 3u);
+  test_finish_after_disabling(false);
+  test_finish_after_disabling(true);
   return 0;
 }

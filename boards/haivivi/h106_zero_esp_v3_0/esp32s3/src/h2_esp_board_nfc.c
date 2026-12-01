@@ -171,13 +171,18 @@ static h2_pal_result_t finish_ndef_write(void* user, h2_pal_periph_id_t id,
                                          const uint8_t* bytes, size_t length) {
   (void)user;
   if (id != H2_ZERO_ESP_NFC_READER_ID) return H2_PAL_ERR_NOT_FOUND;
-  if (!h2_esp_board_nfc_enabled()) return H2_PAL_ERR_UNSUPPORTED;
   if (h2_atomic_flag_test_and_set(&s_nfc_busy, H2_ATOMIC_SEQ_CST))
     return H2_PAL_ERR_BUSY;
   h2_pal_result_t rc = H2_PAL_ERR_UNSUPPORTED;
-  if (h2_esp_board_nfc_enabled() && s_nfc_initialized)
+  if (s_nfc_initialized) {
+    /* A disabled reader still owes the caller release of its preparation. */
+    const bool enabled = h2_esp_board_nfc_enabled();
     rc = h2_pal_nfc_finish_ndef_write(h2_esp_nfc_fm175xx_api(&s_nfc), id,
-                                      prepared, bytes, length);
+                                      prepared, enabled ? bytes : NULL,
+                                      enabled ? length : 0u);
+    if (!enabled && bytes != NULL && rc == H2_PAL_OK)
+      rc = H2_PAL_ERR_UNSUPPORTED;
+  }
   h2_atomic_flag_clear(&s_nfc_busy, H2_ATOMIC_SEQ_CST);
   return rc;
 }
