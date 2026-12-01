@@ -1,4 +1,4 @@
-#include "h2_loader_memory_stage.h"
+#include "h2_h202_memory_stage.h"
 #include "h2_loader_stage.h"
 
 #include <stdbool.h>
@@ -15,7 +15,7 @@ typedef struct stage_file {
   bool present;
 } stage_file_t;
 
-struct h2_loader_memory_stage {
+struct h2_h202_memory_stage {
   h2_pal_fs_api_t fs;
   const h2_pal_mem_api_t* allocator;
   size_t limit;
@@ -23,7 +23,7 @@ struct h2_loader_memory_stage {
   stage_file_t files[3];
 };
 
-static stage_file_t* find_path(h2_loader_memory_stage_t* stage,
+static stage_file_t* find_path(h2_h202_memory_stage_t* stage,
                                const char* path) {
   static const char* const paths[] = {H2_LOADER_STAGE_TMP_PATH,
                                       H2_LOADER_DEFAULT_PACKAGE_PATH,
@@ -34,7 +34,7 @@ static stage_file_t* find_path(h2_loader_memory_stage_t* stage,
   return NULL;
 }
 
-static stage_file_t* open_handle(h2_loader_memory_stage_t* stage,
+static stage_file_t* open_handle(h2_h202_memory_stage_t* stage,
                                  h2_pal_fs_file_t* handle) {
   for (size_t i = 0; i < sizeof(stage->files) / sizeof(stage->files[0]); ++i) {
     if ((void*)handle == &stage->files[i] && stage->files[i].mode != 0)
@@ -43,7 +43,7 @@ static stage_file_t* open_handle(h2_loader_memory_stage_t* stage,
   return NULL;
 }
 
-static void release(h2_loader_memory_stage_t* stage, stage_file_t* file) {
+static void release(h2_h202_memory_stage_t* stage, stage_file_t* file) {
   stage->reserved -= file->capacity;
   h2_pal_mem_free(stage->allocator, file->data);
   memset(file, 0, sizeof(*file));
@@ -51,7 +51,7 @@ static void release(h2_loader_memory_stage_t* stage, stage_file_t* file) {
 
 static int stage_open(void* user, const char* path, h2_pal_fs_open_mode_t mode,
                       h2_pal_fs_file_t** out) {
-  h2_loader_memory_stage_t* stage = user;
+  h2_h202_memory_stage_t* stage = user;
   *out = NULL;
   if (mode != H2_PAL_FS_OPEN_READ && mode != H2_PAL_FS_OPEN_WRITE_TRUNCATE)
     return H2_PAL_ERR_INVALID_ARG;
@@ -91,7 +91,7 @@ static int stage_seek(void* user, h2_pal_fs_file_t* handle, uint64_t offset) {
   return H2_PAL_OK;
 }
 
-static int reserve(h2_loader_memory_stage_t* stage, stage_file_t* file,
+static int reserve(h2_h202_memory_stage_t* stage, stage_file_t* file,
                    size_t size) {
   if (size <= file->capacity) return H2_PAL_OK;
   size_t limit = stage->limit - (stage->reserved - file->capacity);
@@ -113,7 +113,7 @@ static int reserve(h2_loader_memory_stage_t* stage, stage_file_t* file,
 
 static int stage_write(void* user, h2_pal_fs_file_t* handle, const void* data,
                        size_t len, size_t* out) {
-  h2_loader_memory_stage_t* stage = user;
+  h2_h202_memory_stage_t* stage = user;
   stage_file_t* file = open_handle(stage, handle);
   *out = 0u;
   if (file == NULL || file->mode != H2_PAL_FS_OPEN_WRITE_TRUNCATE)
@@ -148,7 +148,7 @@ static int stage_stat(void* user, const char* path, h2_pal_fs_stat_t* out) {
 }
 
 static int stage_remove(void* user, const char* path) {
-  h2_loader_memory_stage_t* stage = user;
+  h2_h202_memory_stage_t* stage = user;
   stage_file_t* file = find_path(stage, path);
   if (file == NULL || !file->present) return H2_PAL_ERR_NOT_FOUND;
   if (file->mode != 0) return H2_PAL_ERR_BUSY;
@@ -181,31 +181,30 @@ static const h2_pal_fs_vtable_t stage_vtable = {
     .rename = stage_rename,
 };
 
-int h2_loader_memory_stage_create(const h2_pal_mem_api_t* allocator,
-                                  size_t byte_limit,
-                                  h2_loader_memory_stage_t** out_stage) {
+int h2_h202_memory_stage_create(const h2_pal_mem_api_t* allocator,
+                                size_t byte_limit,
+                                h2_h202_memory_stage_t** out_stage) {
   if (out_stage == NULL) return H2_PAL_ERR_INVALID_ARG;
   *out_stage = NULL;
   if (allocator == NULL || allocator->vtable == NULL ||
       allocator->vtable->alloc == NULL || allocator->vtable->free == NULL ||
       byte_limit == 0u)
     return H2_PAL_ERR_INVALID_ARG;
-  h2_loader_memory_stage_t* stage = h2_pal_mem_alloc(allocator, sizeof(*stage));
+  h2_h202_memory_stage_t* stage = h2_pal_mem_alloc(allocator, sizeof(*stage));
   if (stage == NULL) return H2_PAL_ERR_NO_MEMORY;
   *stage =
-      (h2_loader_memory_stage_t){.fs = {.user = stage, .vtable = &stage_vtable},
-                                 .allocator = allocator,
-                                 .limit = byte_limit};
+      (h2_h202_memory_stage_t){.fs = {.user = stage, .vtable = &stage_vtable},
+                               .allocator = allocator,
+                               .limit = byte_limit};
   *out_stage = stage;
   return H2_PAL_OK;
 }
 
-const h2_pal_fs_api_t* h2_loader_memory_stage_fs(
-    h2_loader_memory_stage_t* stage) {
+const h2_pal_fs_api_t* h2_h202_memory_stage_fs(h2_h202_memory_stage_t* stage) {
   return stage == NULL ? NULL : &stage->fs;
 }
 
-void h2_loader_memory_stage_destroy(h2_loader_memory_stage_t* stage) {
+void h2_h202_memory_stage_destroy(h2_h202_memory_stage_t* stage) {
   if (stage == NULL) return;
   for (size_t i = 0; i < sizeof(stage->files) / sizeof(stage->files[0]); ++i)
     release(stage, &stage->files[i]);

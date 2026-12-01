@@ -1,4 +1,4 @@
-#include "h2_loader_package.h"
+#include "libs/h2loader/device/src/h2_loader_internal.h"
 #include "h2_loader_sha256.h"
 #include "h2_h2loader_host_package.h"
 
@@ -268,12 +268,14 @@ static void run_case(int same_app, int same_data, int broken_member,
                                        .image_writer = &writer,
                                        .progress = progress,
                                        .progress_user = &f,
-                                       .image_only = image_only,
                                        .clear_data = clear_data,
                                        .clear_data_user = &f};
   h2_loader_package_t package;
   h2_loader_package_inspection_t inspection;
-  assert(h2_loader_package_init(&package, &config) == H2_PAL_OK);
+  const int init_rc = image_only
+                          ? h2_loader_package_init_image_only(&package, &config)
+                          : h2_loader_package_init(&package, &config);
+  assert(init_rc == H2_PAL_OK);
   int inspect = h2_loader_package_inspect_path(
       &package, package.config.package_path, &inspection);
   if (image_only && has_data) {

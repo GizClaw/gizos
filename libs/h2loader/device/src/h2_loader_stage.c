@@ -1,4 +1,4 @@
-#include "h2_loader_stage.h"
+#include "h2_loader_internal.h"
 
 #include <stdio.h>
 #include <string.h>

@@ -1,3 +1,4 @@
+#include "h2_loader_stage.h"
 #include "h2_runtime.h"
 #include "h2_bk7258_board.h"
 #include "h2_h202_board_config.h"
@@ -104,10 +105,42 @@ static void test_startup(void) {
   assert(!ready);
 }
 
+static void test_memory_stage_growth_preserves_received_bytes(void) {
+  h2_h202_memory_stage_t* memory = NULL;
+  assert(h2_h202_memory_stage_create(&stage_allocator, 8192u, &memory) ==
+         H2_PAL_OK);
+  const h2_pal_fs_api_t* fs = h2_h202_memory_stage_fs(memory);
+  h2_pal_fs_file_t* file = NULL;
+  uint8_t first[4096];
+  memset(first, 0x5a, sizeof(first));
+  static const uint8_t second[] = {1u, 2u, 3u};
+  size_t count = 0u;
+  assert(h2_pal_fs_open(fs, H2_LOADER_STAGE_TMP_PATH,
+                        H2_PAL_FS_OPEN_WRITE_TRUNCATE, &file) == H2_PAL_OK);
+  assert(h2_pal_fs_write(fs, file, first, sizeof(first), &count) == H2_PAL_OK);
+  assert(count == sizeof(first));
+  assert(h2_pal_fs_write(fs, file, second, sizeof(second), &count) ==
+         H2_PAL_OK);
+  assert(count == sizeof(second));
+  assert(h2_pal_fs_write(fs, file, first, sizeof(first), &count) ==
+         H2_PAL_ERR_NO_SPACE);
+  assert(h2_pal_fs_close(fs, file) == H2_PAL_OK);
+  assert(h2_pal_fs_open(fs, H2_LOADER_STAGE_TMP_PATH, H2_PAL_FS_OPEN_READ,
+                        &file) == H2_PAL_OK);
+  assert(h2_pal_fs_read(fs, file, first, sizeof(first), &count) == H2_PAL_OK);
+  assert(count == sizeof(first));
+  for (size_t i = 0; i < count; ++i) assert(first[i] == 0x5a);
+  assert(h2_pal_fs_read(fs, file, first, sizeof(first), &count) == H2_PAL_OK);
+  assert(count == sizeof(second) && memcmp(first, second, count) == 0);
+  assert(h2_pal_fs_close(fs, file) == H2_PAL_OK);
+  h2_h202_memory_stage_destroy(memory);
+}
+
 int main(void) {
   test_startup();
+  test_memory_stage_growth_preserves_received_bytes();
   h2_runtime_config_t config = {0};
-  h2_loader_memory_stage_t* stage = NULL;
+  h2_h202_memory_stage_t* stage = NULL;
   board_result = H2_PAL_ERR_IO;
   assert(loader_runtime_config(&config, &stage) == H2_PAL_ERR_IO);
   assert(stage == NULL);
@@ -119,7 +152,7 @@ int main(void) {
   assert(loader_runtime_config(&config, &stage) == H2_PAL_OK);
   assert(strcmp(config.board, "h202_bk_v3") == 0 &&
          strcmp(config.target, "bk7258") == 0);
-  assert(stage != NULL && config.fs == h2_loader_memory_stage_fs(stage));
+  assert(stage != NULL && config.fs == h2_h202_memory_stage_fs(stage));
   h2_pal_fs_file_t* file = NULL;
   assert(h2_pal_fs_open(config.fs, H2_LOADER_DEFAULT_PACKAGE_PATH,
                         H2_PAL_FS_OPEN_WRITE_TRUNCATE, &file) == H2_PAL_OK);
@@ -130,6 +163,6 @@ int main(void) {
   assert(config.modem == h2_pal_unsupported_modem_api());
   assert(config.display == h2_pal_unsupported_display_api());
   assert(config.wifi_sta == h2_pal_unsupported_wifi_sta_api());
-  h2_loader_memory_stage_destroy(stage);
+  h2_h202_memory_stage_destroy(stage);
   return 0;
 }

@@ -3,7 +3,7 @@
 #include "h2_runtime.h"
 #include "h2_pal_unsupported.h"
 #include "h2_loader_boot.h"
-#include "h2_loader_memory_stage.h"
+#include "h2_h202_memory_stage.h"
 
 #define H2_H202_STAGE_MEMORY_LIMIT (6u * 1024u * 1024u)
 
@@ -291,7 +291,6 @@ static void h2loader_startup_worker(void* user) {
       .confirm_user = &s_boot,
       .confirm_active_image = h2_device_boot_policy_confirm,
       .on_event = on_event,
-      .volatile_app_stage = true,
       .hardware_capabilities =
           H2_LOADER_CAPABILITY_UART | H2_LOADER_CAPABILITY_BLE,
   };
@@ -380,7 +379,7 @@ static void h2loader_startup_worker(void* user) {
     wait_forever();
   }
 
-  rc = h2_loader_init(&s_h2loader, &config);
+  rc = h2_loader_init_volatile_app_stage(&s_h2loader, &config);
   if (rc != H2_PAL_OK) {
     (void)h2_pal_mutex_unlock(s_runtime->sync, s_h2loader_operation_mutex);
     record_startup_error("loader_init", rc);
@@ -468,13 +467,13 @@ static void h2loader_startup_worker(void* user) {
 
 /* Loader owns only update/recovery services; business providers live in App. */
 static int loader_runtime_config(h2_runtime_config_t* config,
-                                 h2_loader_memory_stage_t** stage) {
+                                 h2_h202_memory_stage_t** stage) {
   *stage = NULL;
   int rc = h2_bk7258_board_init();
   if (rc == H2_PAL_OK) rc = h2_bk_platform_boot_startup();
   if (rc != H2_PAL_OK) return rc;
-  rc = h2_loader_memory_stage_create(h2_bk_platform_psram_allocator(),
-                                     H2_H202_STAGE_MEMORY_LIMIT, stage);
+  rc = h2_h202_memory_stage_create(h2_bk_platform_psram_allocator(),
+                                   H2_H202_STAGE_MEMORY_LIMIT, stage);
   if (rc != H2_PAL_OK) return rc;
   *config = (h2_runtime_config_t){
       .board = H2_H202_BOARD_NAME,
@@ -498,7 +497,7 @@ static int loader_runtime_config(h2_runtime_config_t* config,
 #endif
       .system_event = h2_bk_platform_system_event_api(),
       .power = h2_bk_platform_power_api(),
-      .fs = h2_loader_memory_stage_fs(*stage),
+      .fs = h2_h202_memory_stage_fs(*stage),
       .switch_api = h2_pal_unsupported_switch_api(),
       .timer = h2_pal_unsupported_timer_api(),
       .disk = h2_pal_unsupported_disk_api(),
@@ -534,7 +533,7 @@ static int loader_runtime_config(h2_runtime_config_t* config,
 #ifndef H2_H202_LOADER_HOST_TEST
 static void h2loader_ap_entry(void* user) {
   h2_runtime_config_t runtime_config;
-  h2_loader_memory_stage_t* stage = NULL;
+  h2_h202_memory_stage_t* stage = NULL;
 
   (void)user;
 
@@ -557,7 +556,7 @@ static void h2loader_ap_entry(void* user) {
   emergency_uart_write_string(0,
                               "H2_BK_H2LOADER_STEP stage=runtime_init end\r\n");
   if (rc != H2_PAL_OK) {
-    h2_loader_memory_stage_destroy(stage);
+    h2_h202_memory_stage_destroy(stage);
     record_startup_error("runtime_init", rc);
     wait_forever();
   }

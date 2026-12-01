@@ -83,12 +83,6 @@ int h2_loader_stage_commit_inspection(
     const h2_loader_package_inspection_t* inspection,
     h2_loader_metadata_t* out_stage);
 
-/** Build Stage metadata from already verified bytes without persisting it. */
-int h2_loader_stage_metadata_from_inspection(
-    uint64_t package_size, const char* package_checksum,
-    const h2_loader_package_inspection_t* inspection,
-    h2_loader_metadata_t* out_stage);
-
 /** Remove the published package and its Stage metadata. */
 int h2_loader_stage_abort(const h2_pal_fs_api_t* fs,
                           const h2_pal_pref_api_t* pref,

@@ -186,10 +186,6 @@ typedef struct h2_loader_config {
   void (*on_event)(void* user, h2_loader_startup_event_t event, int code);
   void* disruptive_user;
   int (*before_disruptive)(void* user, h2_loader_disruptive_action_t action);
-  /** With a volatile Stage filesystem, accept image-only App packages in P1.
-   * Upgrade installs and verifies P2 in the current boot. An uninstalled
-   * candidate is discarded on reset; durable P2 metadata is unchanged. */
-  bool volatile_app_stage;
 } h2_loader_config_t;
 
 typedef struct h2_loader {
@@ -251,6 +247,12 @@ int h2_loader_mfg_ensure_appended_revision(const h2_pal_pref_api_t* pref,
                                            uint32_t previous_revision);
 
 int h2_loader_init(h2_loader_t* loader, const h2_loader_config_t* config);
+/** Initialize with a caller-owned volatile Stage filesystem. Accepts managed
+ * App images without external data while running in the Loader partition.
+ * Upgrade writes and verifies the App partition before rebooting. Uninstalled
+ * candidates are discarded on reset. */
+int h2_loader_init_volatile_app_stage(h2_loader_t* loader,
+                                      const h2_loader_config_t* config);
 /* Call after concurrent command users stop, before reinitializing or releasing
  * loader. */
 void h2_loader_deinit(h2_loader_t* loader);

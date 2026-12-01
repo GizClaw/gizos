@@ -3,7 +3,7 @@
 #include "h2_loader_app_client.h"
 #include "h2_loader_status.h"
 #include "h2_loader_command.h"
-#include "h2_loader_memory_stage.h"
+#include "h2_app_test_fs.h"
 #include "h2_loader_stage.h"
 
 #include <assert.h>
@@ -2138,46 +2138,14 @@ static void test_install_hash_read_error_aborts(void) {
   check_package_destination(H2_PAL_ERR_IO, false, false);
 }
 
-static void test_memory_stage_growth_preserves_received_bytes(void) {
-  test_fixture_t fixture;
-  fixture_init(&fixture, 1u);
-  h2_loader_memory_stage_t* memory = NULL;
-  assert(h2_loader_memory_stage_create(&fixture.mem, 8192u, &memory) ==
-         H2_PAL_OK);
-  const h2_pal_fs_api_t* fs = h2_loader_memory_stage_fs(memory);
-  h2_pal_fs_file_t* file = NULL;
-  uint8_t first[4096];
-  memset(first, 0x5a, sizeof(first));
-  static const uint8_t second[] = {1u, 2u, 3u};
-  size_t count = 0u;
-  assert(h2_pal_fs_open(fs, H2_LOADER_STAGE_TMP_PATH,
-                        H2_PAL_FS_OPEN_WRITE_TRUNCATE, &file) == H2_PAL_OK);
-  assert(h2_pal_fs_write(fs, file, first, sizeof(first), &count) == H2_PAL_OK);
-  assert(count == sizeof(first));
-  assert(h2_pal_fs_write(fs, file, second, sizeof(second), &count) ==
-         H2_PAL_OK);
-  assert(count == sizeof(second));
-  assert(h2_pal_fs_close(fs, file) == H2_PAL_OK);
-  assert(h2_pal_fs_open(fs, H2_LOADER_STAGE_TMP_PATH, H2_PAL_FS_OPEN_READ,
-                        &file) == H2_PAL_OK);
-  assert(h2_pal_fs_read(fs, file, first, sizeof(first), &count) == H2_PAL_OK);
-  assert(count == sizeof(first));
-  for (size_t i = 0; i < count; ++i) assert(first[i] == 0x5a);
-  assert(h2_pal_fs_read(fs, file, first, sizeof(first), &count) == H2_PAL_OK);
-  assert(count == sizeof(second) && memcmp(first, second, count) == 0);
-  assert(h2_pal_fs_close(fs, file) == H2_PAL_OK);
-  h2_loader_memory_stage_destroy(memory);
-}
-
 static void test_volatile_stage_installs_before_reboot(void) {
   test_fixture_t fixture;
   fixture_init(&fixture, 1u);
-  h2_loader_memory_stage_t* memory = NULL;
-  assert(h2_loader_memory_stage_create(&fixture.mem, 4096u, &memory) ==
+  h2_app_test_fs_t memory;
+  assert(h2_app_test_fs_init(&memory, &fixture.mem) == H2_PAL_OK);
+  fixture.config.package.fs = &memory.api;
+  assert(h2_loader_init_volatile_app_stage(&fixture.loader, &fixture.config) ==
          H2_PAL_OK);
-  fixture.config.package.fs = h2_loader_memory_stage_fs(memory);
-  fixture.config.volatile_app_stage = true;
-  assert(h2_loader_init(&fixture.loader, &fixture.config) == H2_PAL_OK);
   const h2_pal_fs_api_t* fs = fixture.config.package.fs;
   h2_pal_fs_file_t* file = NULL;
   size_t written = 0u;
@@ -2188,8 +2156,6 @@ static void test_volatile_stage_installs_before_reboot(void) {
   assert(h2_pal_fs_write(fs, file, install_archive, sizeof(install_archive),
                          &written) == H2_PAL_OK);
   assert(written == sizeof(install_archive));
-  assert(h2_pal_fs_write(fs, file, install_archive, 4096u, &written) ==
-         H2_PAL_ERR_NO_SPACE);
   assert(h2_pal_fs_sync(fs, file) == H2_PAL_OK);
   assert(h2_pal_fs_close(fs, file) == H2_PAL_OK);
   assert(h2_pal_fs_rename(fs, H2_LOADER_STAGE_TMP_PATH,
@@ -2221,18 +2187,17 @@ static void test_volatile_stage_installs_before_reboot(void) {
   assert(!read_metadata(&fixture, H2_LOADER_METADATA_SLOT_STAGE, &persisted)
               .valid);
   h2_loader_deinit(&fixture.loader);
-  h2_loader_memory_stage_destroy(memory);
-  assert(h2_loader_memory_stage_create(&fixture.mem, 4096u, &memory) ==
+  assert(h2_app_test_fs_deinit(&memory) == H2_PAL_OK);
+  assert(h2_app_test_fs_init(&memory, &fixture.mem) == H2_PAL_OK);
+  assert(h2_loader_init_volatile_app_stage(&fixture.loader, &fixture.config) ==
          H2_PAL_OK);
-  fixture.config.package.fs = h2_loader_memory_stage_fs(memory);
-  assert(h2_loader_init(&fixture.loader, &fixture.config) == H2_PAL_OK);
   assert(!fixture.loader.status.stage.valid);
   h2_loader_startup_action_t action;
   assert(h2_loader_startup(&fixture.loader, &action) == H2_PAL_OK);
   assert(action == H2_LOADER_STARTUP_ACTION_REBOOTING_APP);
   assert(fixture.reboot_calls == 2u && fixture.writer_finishes == 1u);
   h2_loader_deinit(&fixture.loader);
-  h2_loader_memory_stage_destroy(memory);
+  assert(h2_app_test_fs_deinit(&memory) == H2_PAL_OK);
 }
 
 static void test_ble_identity_capacity(void) {
@@ -2763,7 +2728,6 @@ int main(void) {
   test_current_loader_identity_ignores_foreign_metadata();
   test_read_current_loader_identity();
   test_stats_observes_installed_checksum();
-  test_memory_stage_growth_preserves_received_bytes();
   test_volatile_stage_installs_before_reboot();
   test_plan_missing_destination();
   test_install_verified_destination_does_not_abort();

@@ -23,6 +23,13 @@ filegroup(
     srcs = _CORE_SOURCES,
 )
 
+cc_library(
+    name = "device_internal_headers",
+    hdrs = ["src/h2_loader_internal.h"],
+    visibility = ["//visibility:private"],
+    deps = [":api"],
+)
+
 # Public API for callers that compile the implementation with the SDK ABI.
 cc_library(
     name = "api",
@@ -61,6 +68,7 @@ cc_library(
         "//conditions:default": [],
     }),
     deps = [
+        ":device_internal_headers",
         ":tasks",
         "//libs/archive/bundle",
         "//libs/command",
@@ -135,6 +143,7 @@ cc_test(
     deps = [
         ":device",
         "//libs/sync/atomic/providers/c11",
+        "//libs/testing:testing_pal",
     ],
 )
 
@@ -158,6 +167,7 @@ cc_test(
     target_compatible_with = HOST_TOOL_COMPATIBILITY,
     deps = [
         ":device",
+        ":device_internal_headers",
         "//libs/h2loader/host",
         "//libs/sync/atomic/providers/c11",
     ],
@@ -201,6 +211,7 @@ cc_library(
     name = "firmware_api",
     deps = [
         ":api",
+        ":device_internal_headers",
         ":tasks",
         "//libs/crypto/sha256",
     ],

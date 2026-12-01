@@ -1,6 +1,6 @@
 #include "h2_loader_command.h"
 #include "h2_loader_status.h"
-#include "h2_loader_stage.h"
+#include "h2_loader_internal.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -1185,10 +1185,13 @@ static h2_pal_result_t h2loader_reboot_handler_unlocked(
   }
   if (strcmp(argv[2], "upgrade") == 0) {
     transition.target = "upgrade";
+    const bool installs_before_reboot =
+        h2_loader_package_is_image_only(&self->config.loader->package) &&
+        self->config.loader->status.stage.valid;
     rc = h2_loader_reboot_upgrade_with_transition(
         self->config.loader, h2loader_reboot_transition, &transition);
     h2loader_reboot_failure(&transition, rc);
-    if (rc != H2_PAL_OK && transition.emitted) {
+    if (installs_before_reboot && rc != H2_PAL_OK && transition.emitted) {
       printf("H2_LOADER_REBOOT_FINAL target=upgrade result=fail code=%d\n", rc);
       (void)h2_command_flush(&self->command);
     }

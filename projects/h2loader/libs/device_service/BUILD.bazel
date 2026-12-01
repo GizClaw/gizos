@@ -54,9 +54,7 @@ cc_library(
     hdrs = [":service_headers"],
     includes = ["include"],
     deps = [
-        "//libs/crypto/sha256",
-        "//libs/h2loader/device:api",
-        "//libs/h2loader/device:tasks",
+        "//libs/h2loader/device:firmware_api",
         "//libs/runtime",
         "//projects/h2loader/apps/headless:loader",
     ],
