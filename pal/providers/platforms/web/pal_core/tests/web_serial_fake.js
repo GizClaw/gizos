@@ -124,8 +124,9 @@ globalThis.h2FakeSerialPort = h2FakePort;
 
 class H2FakeAudioSource {
   connect(node) { return node; }
-  start() {
+  start(when) {
     this.started = true;
+    globalThis.h2FakeAudioLastStartS = when;
     globalThis.h2FakeAudioActiveSources =
         (globalThis.h2FakeAudioActiveSources || 0) + 1;
   }
@@ -141,10 +142,10 @@ class H2FakeAudioSource {
 
 class H2FakeAudioContext {
   constructor() {
-    this.currentTime = 0;
     this.destination = {};
     this.state = 'running';
   }
+  get currentTime() { return (globalThis.h2FakeAudioClockMs || 0) / 1000; }
   createBuffer(channels, samples, sampleRate) {
     const outputs = Array.from(
         {length: channels}, () => new Float32Array(samples));

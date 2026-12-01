@@ -510,6 +510,49 @@ cc_test(
 )
 
 cc_test(
+    name = "zero_esp_extflash_lifecycle_test",
+    srcs = [
+        "include/h2_esp_board_config.h",
+        "src/h2_esp_board_extflash.c",
+        "src/h2_esp_board_extflash_recovery.h",
+        "src/h2_esp_board_fs_mount.c",
+        "src/h2_esp_board_private.h",
+        "tests/extflash_include/esp_flash.h",
+        "tests/extflash_include/esp_flash_spi_init.h",
+        "tests/extflash_include/esp_littlefs.h",
+        "tests/extflash_include/esp_log.h",
+        "tests/extflash_include/esp_partition.h",
+        "tests/extflash_include/h2_esp_platform_safe_call.h",
+        "tests/extflash_include/hal/spi_flash_types.h",
+        "tests/fs_include/h2_esp_platform_core.h",
+        "tests/system_include/driver/gpio.h",
+        "tests/system_include/driver/spi_master.h",
+        "tests/system_include/esp_attr.h",
+        "tests/system_include/esp_err.h",
+        "tests/test_h2_esp_board_extflash_lifecycle.c",
+    ],
+    conlyopts = H2_C11_OPTS,
+    copts = H2_WARNING_COPTS,
+    includes = [
+        "include",
+        "src",
+        "tests/extflash_include",
+        "tests/fs_include",
+        "tests/system_include",
+    ],
+    local_defines = ["mkdir=h2_test_extflash_mkdir"],
+    target_compatible_with = select({
+        "//tools/bazel/platforms:host_linux_target_linux": [],
+        "//tools/bazel/platforms:host_macos_target_macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        "//libs/runtime",
+        "//pal",
+    ],
+)
+
+cc_test(
     name = "modem_lifecycle_test",
     srcs = [
         "src/h2_esp_board_modem_lifecycle.h",

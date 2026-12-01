@@ -71,6 +71,53 @@ EM_JS(void, h2_web_test_audio_active_sources,
 });
 /* clang-format on */
 
+/* clang-format off */
+EM_JS(void, h2_web_test_audio_set_clock_ms,
+      (void *context, h2_web_main_result_t *result, h2_web_main_completion_t *completion), {
+  h2WebMain(context, result, completion, ["u32"], null,
+    (ms) => { globalThis.h2FakeAudioClockMs = ms; });
+});
+
+EM_JS(void, h2_web_test_audio_last_start_ms,
+      (void *context, h2_web_main_result_t *result, h2_web_main_completion_t *completion), {
+  h2WebMain(context, result, completion, [], "i32",
+    () => Math.round((globalThis.h2FakeAudioLastStartS || 0) * 1000));
+});
+/* clang-format on */
+
+static int h2_web_test_audio_start_lead(const h2_pal_audio_api_t* audio) {
+  const h2_audio_pcm_format_t format = {16000u, 320u, 1u,
+                                        H2_AUDIO_SAMPLE_S16LE};
+  const h2_audio_track_config_t config = {
+      .format = format,
+      .volume_factor_milli = 1000u,
+  };
+  int16_t samples[320] = {0};
+  h2_audio_frame_t frame =
+      h2_audio_frame_for_buffer(samples, sizeof(samples), format);
+  frame.bytes = sizeof(samples);
+  h2_pal_audio_track_t* track = NULL;
+  if (h2_pal_audio_start_speaker(audio) != H2_AUDIO_OK ||
+      h2_pal_audio_create_track(audio, &config, &track) != H2_AUDIO_OK ||
+      h2_pal_audio_track_write(track, &frame, 0u) != H2_AUDIO_OK)
+    return 114;
+  const int first_ms =
+      h2_web_main_call(h2_web_test_audio_last_start_ms, NULL).i32;
+  /* A 50 ms producer stall must fit before the first 20 ms frame ends. */
+  (void)h2_web_main_call(h2_web_test_audio_set_clock_ms,
+                         (const void*[]){&(uint32_t){50u}});
+  if (h2_pal_audio_track_write(track, &frame, 0u) != H2_AUDIO_OK ||
+      first_ms + 20 <= 50 ||
+      h2_web_main_call(h2_web_test_audio_last_start_ms, NULL).i32 !=
+          first_ms + 20 ||
+      h2_pal_audio_track_close(track) != H2_AUDIO_OK ||
+      h2_pal_audio_stop_speaker(audio) != H2_AUDIO_OK)
+    return 115;
+  (void)h2_web_main_call(h2_web_test_audio_set_clock_ms,
+                         (const void*[]){&(uint32_t){0u}});
+  return 0;
+}
+
 static void h2_web_test_task(void* user) {
   int* ran = user;
   *ran = 1;
@@ -1254,6 +1301,8 @@ MAIN_THREAD_EM_ASM({ globalThis.fetch = globalThis.h2SavedFetch; });
         h2_pal_audio_track_close(held_track) != H2_AUDIO_OK)
       return 113;
   }
+  const int lead_result = h2_web_test_audio_start_lead(audio);
+  if (lead_result != 0) return lead_result;
   h2_web_webrtc_test_t webrtc_test = {0};
   const h2_pal_webrtc_api_t* webrtc = h2_web_platform_webrtc_api(platform);
   /* clang-format off */

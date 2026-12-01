@@ -17,9 +17,18 @@ bool h2_esp_board_modem_ri_pending(void);
 typedef void (*h2_esp_board_entry_task_fn)(void* user);
 
 /** Nonblocking atomic scan policy, default off; enumeration is unconditional.
- * The next scan initializes or powers down the reader. MFG enables explicitly.
+ * Scan or session preparation initializes the enabled reader. The next scan
+ * powers down the disabled reader. MFG enables explicitly.
  */
 void h2_esp_board_set_nfc_enabled(bool enabled);
+
+/** Borrow the reader-session API for the board lifetime. Prepare and exchange
+ * share the reader with ordinary NFC operations and require NFC enabled.
+ * Finish or cancel through h2_pal_nfc_finish_ndef_write() on this board's NFC
+ * PAL before freeing the read bytes. While disabled, finish releases any
+ * matching preparation without writing and rejects requests to write data.
+ */
+const h2_pal_nfc_reader_session_api_t* h2_esp_board_nfc_session_api(void);
 
 /** Borrow the image-lifetime arena, or NULL if early reservation failed.
  * Runtime teardown does not invalidate this API; callers free their own blocks.
