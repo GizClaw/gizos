@@ -208,7 +208,8 @@ static void checksum(const uint8_t* data, size_t len, char out[65]) {
   h2_loader_sha256_hex(hash, out);
 }
 
-static void run_case(int same_app, int same_data, int broken_member) {
+static void run_case(int same_app, int same_data, int broken_member,
+                     bool image_only, bool has_data) {
   fixture_t f = {0};
   const h2_pal_mem_vtable_t mv = {.alloc = allocate, .free = release};
   const h2_pal_mem_api_t mem = {.user = &f, .vtable = &mv};
@@ -245,7 +246,7 @@ static void run_case(int same_app, int same_data, int broken_member) {
               .read = source_read,
               .user = (void*)new_app},
       .data_entries = &data,
-      .data_entry_count = 1u,
+      .data_entry_count = has_data ? 1u : 0u,
       .write = package_write,
       .write_user = &f};
   h2_h2loader_host_package_writer_result_t produced;
@@ -267,16 +268,24 @@ static void run_case(int same_app, int same_data, int broken_member) {
                                        .image_writer = &writer,
                                        .progress = progress,
                                        .progress_user = &f,
+                                       .image_only = image_only,
                                        .clear_data = clear_data,
                                        .clear_data_user = &f};
   h2_loader_package_t package;
   h2_loader_package_inspection_t inspection;
   assert(h2_loader_package_init(&package, &config) == H2_PAL_OK);
-  assert(h2_loader_package_inspect_path(&package, package.config.package_path,
-                                        &inspection) == H2_PAL_OK);
+  int inspect = h2_loader_package_inspect_path(
+      &package, package.config.package_path, &inspection);
+  if (image_only && has_data) {
+    assert(inspect == H2_PAL_ERR_UNSUPPORTED);
+    assert(f.app_begins == 0u && f.data_clears == 0u);
+    return;
+  }
+  assert(inspect == H2_PAL_OK);
   assert(inspection.manifest.format == 2u &&
          inspection.data_checksum_len == 65u);
-  assert(inspection.data_bytes == DATA_SIZE && inspection.pixa_bytes == 0u);
+  assert(inspection.data_bytes == (has_data ? DATA_SIZE : 0u) &&
+         inspection.pixa_bytes == 0u);
   if (broken_member != 0) {
     if (broken_member == 3) {
       char* value = strstr((char*)f.package + 512u, "data_sha256=");
@@ -307,12 +316,19 @@ static void run_case(int same_app, int same_data, int broken_member) {
   h2_loader_package_install_plan_t plan;
   assert(h2_loader_package_plan_install(&package, &inspection, 2u, &plan) ==
          H2_PAL_OK);
-  assert(plan.update_app == !same_app && plan.update_data == !same_data);
+  assert(plan.update_app == !same_app &&
+         plan.update_data == (!same_data && !image_only));
   if (same_app && same_data)
     f.deny_alloc = 1; /* No inflater may be initialized. */
   h2_loader_package_install_result_t installed;
   int rc = h2_loader_package_install_to(&package, &inspection, 2u, &plan,
                                         &installed);
+  if (image_only) {
+    assert(rc == H2_PAL_OK && installed.app_written && !installed.data_written);
+    assert(f.app_finishes == 1u && f.data_clears == 0u && f.data_writes == 0u);
+    assert(f.checksum_len == 65u && f.checksum[0] != produced.data_sha256[0]);
+    return;
+  }
   int fails = (broken_member == 1 && !same_app) ||
               ((broken_member == 2 || broken_member == 3) && !same_data);
   if (fails) {
@@ -347,13 +363,15 @@ int main(void) {
     new_data[i] = (uint8_t)(1u + state % 255u);
   }
   for (int app = 0; app <= 1; ++app)
-    for (int data = 0; data <= 1; ++data) run_case(app, data, 0);
+    for (int data = 0; data <= 1; ++data) run_case(app, data, 0, false, true);
   /* A deliberately invalid skipped stream proves that it was not inflated. */
-  run_case(1, 0, 1);
-  run_case(0, 1, 2);
-  run_case(1, 1, 1);
-  run_case(0, 0, 1);
-  run_case(0, 0, 2);
-  run_case(0, 0, 3);
+  run_case(1, 0, 1, false, true);
+  run_case(0, 1, 2, false, true);
+  run_case(1, 1, 1, false, true);
+  run_case(0, 0, 1, false, true);
+  run_case(0, 0, 2, false, true);
+  run_case(0, 0, 3, false, true);
+  run_case(0, 0, 0, true, false);
+  run_case(0, 0, 0, true, true);
   return 0;
 }

@@ -42,15 +42,13 @@ int h2_loader_stage_publish(h2_loader_package_t* package,
                                            &inspection, out_stage);
 }
 
-int h2_loader_stage_commit_inspection(
-    const h2_pal_pref_api_t* pref, uint64_t package_size,
-    const char* package_checksum,
+int h2_loader_stage_metadata_from_inspection(
+    uint64_t package_size, const char* package_checksum,
     const h2_loader_package_inspection_t* inspection,
     h2_loader_metadata_t* out_stage) {
   h2_loader_metadata_t stage = {0};
-  int rc;
 
-  if (pref == NULL || package_checksum == NULL || inspection == NULL ||
+  if (out_stage == NULL || package_checksum == NULL || inspection == NULL ||
       package_size == 0u || inspection->legacy ||
       inspection->manifest.format == 0u) {
     return H2_PAL_ERR_INVALID_ARG;
@@ -66,10 +64,24 @@ int h2_loader_stage_commit_inspection(
   copy_text(stage.board, sizeof(stage.board), inspection->manifest.board);
   copy_text(stage.target, sizeof(stage.target), inspection->manifest.target);
   stage.valid = 1;
-  rc = h2_loader_metadata_write(pref, H2_LOADER_METADATA_SLOT_STAGE, &stage);
-  if (rc != H2_PAL_OK) return rc;
-  if (out_stage != NULL) *out_stage = stage;
-  return H2_PAL_OK;
+  int rc = h2_loader_metadata_validate(H2_LOADER_METADATA_SLOT_STAGE, &stage);
+  if (rc == H2_PAL_OK) *out_stage = stage;
+  return rc;
+}
+
+int h2_loader_stage_commit_inspection(
+    const h2_pal_pref_api_t* pref, uint64_t package_size,
+    const char* package_checksum,
+    const h2_loader_package_inspection_t* inspection,
+    h2_loader_metadata_t* out_stage) {
+  if (pref == NULL) return H2_PAL_ERR_INVALID_ARG;
+  h2_loader_metadata_t stage;
+  int rc = h2_loader_stage_metadata_from_inspection(
+      package_size, package_checksum, inspection, &stage);
+  if (rc == H2_PAL_OK)
+    rc = h2_loader_metadata_write(pref, H2_LOADER_METADATA_SLOT_STAGE, &stage);
+  if (rc == H2_PAL_OK && out_stage != NULL) *out_stage = stage;
+  return rc;
 }
 
 int h2_loader_stage_abort(const h2_pal_fs_api_t* fs,

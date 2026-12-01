@@ -190,9 +190,9 @@ static int read_control_fields(const h2_pal_pref_api_t* pref,
   return H2_PAL_OK;
 }
 
-int h2_loader_read_pref_status(const h2_pal_pref_api_t* pref,
-                               const h2_pal_mem_api_t* allocator,
-                               h2_loader_status_t* out_status) {
+static int read_pref_status(const h2_pal_pref_api_t* pref,
+                            const h2_pal_mem_api_t* allocator, bool read_stage,
+                            h2_loader_status_t* out_status) {
   int present = 0;
   int rc;
   if (pref == NULL || allocator == NULL || out_status == NULL) {
@@ -208,7 +208,9 @@ int h2_loader_read_pref_status(const h2_pal_pref_api_t* pref,
                                  &out_status->field, &present); \
     if (rc != H2_PAL_OK) return rc;                             \
   } while (0)
-  READ_SLOT(H2_LOADER_METADATA_SLOT_STAGE, stage);
+  if (read_stage) {
+    READ_SLOT(H2_LOADER_METADATA_SLOT_STAGE, stage);
+  }
   READ_SLOT(H2_LOADER_METADATA_SLOT_PARTITION_1, partition_1);
   READ_SLOT(H2_LOADER_METADATA_SLOT_PARTITION_2, partition_2);
 #undef READ_SLOT
@@ -216,6 +218,12 @@ int h2_loader_read_pref_status(const h2_pal_pref_api_t* pref,
   if (rc != H2_PAL_OK) return rc;
   if (!present) memset(&out_status->mfg, 0, sizeof(out_status->mfg));
   return H2_PAL_OK;
+}
+
+int h2_loader_read_pref_status(const h2_pal_pref_api_t* pref,
+                               const h2_pal_mem_api_t* allocator,
+                               h2_loader_status_t* out_status) {
+  return read_pref_status(pref, allocator, true, out_status);
 }
 
 static void status_from_config(const h2_loader_config_t* config,
@@ -289,8 +297,12 @@ static int partition_is_bootable(h2_loader_t* loader, uint32_t partition_id,
 int h2_loader_read_status(h2_loader_t* loader, h2_loader_status_t* out_status) {
   int rc;
   if (loader == NULL || out_status == NULL) return H2_PAL_ERR_INVALID_ARG;
-  rc = h2_loader_read_pref_status(loader->config.pref,
-                                  loader->config.package.allocator, out_status);
+  const bool volatile_stage = loader->config.volatile_app_stage;
+  h2_loader_metadata_t stage;
+  if (volatile_stage) stage = loader->status.stage;
+  rc = read_pref_status(loader->config.pref, loader->config.package.allocator,
+                        !volatile_stage, out_status);
+  if (volatile_stage) out_status->stage = stage;
   if (rc != H2_PAL_OK) return rc;
   status_from_config(&loader->config, out_status);
   rc = refresh_partitions(loader, out_status);
@@ -496,8 +508,10 @@ int h2_loader_begin_stage(h2_loader_t* loader, const char* temporary_path,
   if (loader == NULL || loader->config.package.fs == NULL) {
     return H2_PAL_ERR_INVALID_ARG;
   }
-  rc = h2_loader_stage_begin(loader->config.pref);
-  if (rc != H2_PAL_OK) return rc;
+  if (!loader->config.volatile_app_stage) {
+    rc = h2_loader_stage_begin(loader->config.pref);
+    if (rc != H2_PAL_OK) return rc;
+  }
   rc = remove_optional_file(loader->config.package.fs, temporary_path);
   if (rc == H2_PAL_OK) {
     rc = remove_optional_file(loader->config.package.fs, previous_path);
@@ -515,6 +529,17 @@ int h2_loader_commit_stage(h2_loader_t* loader, uint64_t bytes,
                            const char* sha256) {
   h2_loader_metadata_t stage;
   if (loader == NULL) return H2_PAL_ERR_INVALID_ARG;
+  if (loader->config.volatile_app_stage) {
+    const char* path = loader->config.package.package_path;
+    h2_loader_package_inspection_t inspection;
+    int rc =
+        h2_loader_package_verify_path(&loader->package, path, bytes, sha256);
+    if (rc == H2_PAL_OK)
+      rc = h2_loader_package_inspect_path(&loader->package, path, &inspection);
+    return rc == H2_PAL_OK ? h2_loader_commit_inspected_stage(
+                                 loader, bytes, sha256, &inspection)
+                           : rc;
+  }
   int rc = h2_loader_stage_publish(&loader->package, loader->config.pref, bytes,
                                    sha256, &stage);
   if (rc == H2_PAL_OK) loader->status.stage = stage;
@@ -526,16 +551,32 @@ int h2_loader_commit_inspected_stage(
     const h2_loader_package_inspection_t* inspection) {
   h2_loader_metadata_t stage;
   if (loader == NULL) return H2_PAL_ERR_INVALID_ARG;
-  int rc = h2_loader_stage_commit_inspection(loader->config.pref, bytes, sha256,
-                                             inspection, &stage);
+  int rc;
+  if (loader->config.volatile_app_stage) {
+    if (inspection == NULL) return H2_PAL_ERR_INVALID_ARG;
+    const h2_loader_package_manifest_t* manifest = &inspection->manifest;
+    if (manifest->role != H2_LOADER_IMAGE_ROLE_APP)
+      return H2_PAL_ERR_UNSUPPORTED;
+    if (strcmp(manifest->board, loader->config.board) != 0 ||
+        strcmp(manifest->target, loader->config.target) != 0)
+      return H2_PAL_ERR_FORMAT;
+    rc = h2_loader_stage_metadata_from_inspection(bytes, sha256, inspection,
+                                                  &stage);
+  } else {
+    rc = h2_loader_stage_commit_inspection(loader->config.pref, bytes, sha256,
+                                           inspection, &stage);
+  }
   if (rc == H2_PAL_OK) loader->status.stage = stage;
   return rc;
 }
 
 int h2_loader_cancel_stage(h2_loader_t* loader) {
   if (loader == NULL) return H2_PAL_ERR_INVALID_ARG;
-  int rc = h2_loader_stage_abort(loader->config.package.fs, loader->config.pref,
-                                 loader->config.package.package_path);
+  const char* path = loader->config.package.package_path;
+  const h2_pal_fs_api_t* fs = loader->config.package.fs;
+  int rc = loader->config.volatile_app_stage
+               ? remove_optional_file(fs, path)
+               : h2_loader_stage_abort(fs, loader->config.pref, path);
   if (rc == H2_PAL_OK)
     memset(&loader->status.stage, 0, sizeof(loader->status.stage));
   return rc;
@@ -576,9 +617,14 @@ static int inspect_current_stage(h2_loader_t* loader,
               loader->status.stage.version);
   }
   if (rc != H2_PAL_OK) {
-    h2_loader_metadata_t invalid = {0};
-    (void)h2_loader_metadata_write(loader->config.pref,
-                                   H2_LOADER_METADATA_SLOT_STAGE, &invalid);
+    const h2_loader_metadata_t invalid = {0};
+    if (loader->config.volatile_app_stage) {
+      (void)remove_optional_file(loader->config.package.fs,
+                                 loader->config.package.package_path);
+    } else {
+      (void)h2_loader_metadata_write(loader->config.pref,
+                                     H2_LOADER_METADATA_SLOT_STAGE, &invalid);
+    }
     loader->status.stage = invalid;
   }
   return rc;
@@ -881,6 +927,7 @@ int h2_loader_init(h2_loader_t* loader, const h2_loader_config_t* config) {
   }
   memset(loader, 0, sizeof(*loader));
   loader->config = *config;
+  if (config->volatile_app_stage) loader->config.package.image_only = 1;
   loader->config.package.package_path = default_if_empty(
       config->package.package_path, H2_LOADER_DEFAULT_PACKAGE_PATH);
   loader->config.package.data_root =
@@ -959,7 +1006,8 @@ int h2_loader_startup(h2_loader_t* loader,
     return fail_recovery(loader, H2_PAL_ERR_INVALID_STATE);
   }
   if (loader->force_command_mode ||
-      loader->status.boot_intent == H2_LOADER_BOOT_INTENT_LOADER) {
+      loader->status.boot_intent == H2_LOADER_BOOT_INTENT_LOADER ||
+      (loader->config.volatile_app_stage && loader->status.stage.valid)) {
     return H2_PAL_OK;
   }
   if (loader->status.boot_intent != H2_LOADER_BOOT_INTENT_AUTO) {
@@ -1020,10 +1068,50 @@ int h2_loader_reboot_app_with_transition(
       H2_LOADER_DISRUPTIVE_REBOOT_APP, transition, transition_user);
 }
 
+static int install_volatile_stage(h2_loader_t* loader,
+                                  h2_loader_reboot_transition_fn transition,
+                                  void* transition_user) {
+  if (loader->status.running_partition_id !=
+          loader->config.h2loader_partition_id ||
+      loader->status.stage.role != H2_LOADER_IMAGE_ROLE_APP ||
+      !mfg_gate_satisfied(loader))
+    return H2_PAL_ERR_INVALID_STATE;
+
+  h2_loader_package_inspection_t inspection;
+  int rc = inspect_current_stage(loader, &inspection);
+  if (rc != H2_PAL_OK) return fail_recovery(loader, rc);
+  /* Keep P1 selected after power loss until a verified P2 is ready to boot. */
+  if (loader->status.boot_intent != H2_LOADER_BOOT_INTENT_LOADER) {
+    rc = pref_set_u32(loader->config.pref, "boot_intent",
+                      H2_LOADER_BOOT_INTENT_LOADER);
+    if (rc != H2_PAL_OK) return fail_recovery(loader, rc);
+    loader->status.boot_intent = H2_LOADER_BOOT_INTENT_LOADER;
+  }
+  /* The command transport can reconnect while flash installation is busy. */
+  if (transition != NULL) {
+    rc = transition(transition_user);
+    if (rc != H2_PAL_OK) return fail_recovery(loader, rc);
+  }
+  /* Invalidate any older SD package before replacing P2. The next SD boot
+   * removes the stale package through the ordinary Stage recovery path. */
+  rc = h2_loader_stage_begin(loader->config.pref);
+  if (rc != H2_PAL_OK) return fail_recovery(loader, rc);
+  rc = write_partition_2(loader, &inspection);
+  if (rc == H2_PAL_OK) rc = h2_loader_set_last_result(loader, H2_PAL_OK);
+  if (rc == H2_PAL_OK) {
+    rc = set_next_and_reboot(loader, loader->config.app_partition_id,
+                             H2_LOADER_BOOT_INTENT_AUTO,
+                             H2_LOADER_DISRUPTIVE_REBOOT_UPGRADE, NULL, NULL);
+  }
+  return rc == H2_PAL_OK ? rc : fail_recovery(loader, rc);
+}
+
 int h2_loader_reboot_upgrade_with_transition(
     h2_loader_t* loader, h2_loader_reboot_transition_fn transition,
     void* transition_user) {
   if (loader == NULL) return H2_PAL_ERR_INVALID_ARG;
+  if (loader->config.volatile_app_stage && loader->status.stage.valid)
+    return install_volatile_stage(loader, transition, transition_user);
   return set_next_and_reboot(
       loader, loader->config.h2loader_partition_id, H2_LOADER_BOOT_INTENT_AUTO,
       H2_LOADER_DISRUPTIVE_REBOOT_UPGRADE, transition, transition_user);

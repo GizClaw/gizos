@@ -42,6 +42,7 @@ static int loader_failed_attempt(h2_loader_t* loader,
 #include "h2_loader_boot.h"
 #include "h2_loader_command.h"
 #include "h2_loader_package.h"
+#include "h2_loader_memory_stage.h"
 #include "h2_loader_ble.h"
 #include "h2loader_bleikcp_internal.h"
 #include "core/h2_pal_errors.h"
@@ -71,6 +72,7 @@ static void h2_bk_serial_log_string(int port, const char* string) {
 #define H2_BK_STAGE_PATH "/dl/update.tar.zlib"
 #define H2_BK_STAGE_PREV_PATH "/dl/update.tar.zlib.prev"
 #define H2_BK_STARTUP_RETRY_DELAY_MS 10000u
+#define H2_H202_STAGE_MEMORY_LIMIT (6u * 1024u * 1024u)
 
 static h2_pal_fs_api_t s_h2loader_fs;
 static h2_runtime_t* s_runtime;
@@ -336,11 +338,27 @@ static const h2_pal_disk_api_t s_coredump_disk = {
 static void h2loader_startup_worker(void* user) {
   h2_pal_firmware_info_t firmware_info;
   char device_uid[13];
+  const h2_pal_mem_api_t* allocator = h2_bk_platform_psram_allocator();
+  const h2_pal_fs_api_t* install_fs = &s_h2loader_fs;
+  const bool volatile_stage = !h2_bk7258_board_sd_present();
+  int rc;
+  if (volatile_stage) {
+    h2_loader_memory_stage_t* memory_stage = NULL;
+    rc = h2_loader_memory_stage_create(allocator, H2_H202_STAGE_MEMORY_LIMIT,
+                                       &memory_stage);
+    if (rc != H2_PAL_OK) {
+      record_startup_error("memory_stage", rc);
+      wait_forever();
+    }
+    install_fs = h2_loader_memory_stage_fs(memory_stage);
+    clear_startup_error();
+    emergency_uart_write_string(0, "H2_BK_H2LOADER_STORAGE stage=psram\r\n");
+  }
   h2_loader_config_t config = {
       .package =
           {
-              .fs = &s_h2loader_fs,
-              .allocator = h2_bk_platform_psram_allocator(),
+              .fs = install_fs,
+              .allocator = allocator,
               .digest =
                   {
                       .start = command_digest_start,
@@ -368,14 +386,15 @@ static void h2loader_startup_worker(void* user) {
           },
       .confirm_user = &s_boot,
       .confirm_active_image = h2_device_boot_policy_confirm,
-      .mount_file_point = H2_H202_LOADER_MOUNT,
+      .mount_file_point = volatile_stage ? NULL : H2_H202_LOADER_MOUNT,
       .on_event = on_event,
+      .volatile_app_stage = volatile_stage,
       .hardware_capabilities =
           H2_LOADER_CAPABILITY_UART | H2_LOADER_CAPABILITY_BLE,
   };
   h2_loader_command_config_t command_config = {
       .loader = &s_h2loader,
-      .fs = &s_h2loader_fs,
+      .fs = install_fs,
       .http = s_runtime->http,
       .wifi = s_runtime->wifi_sta,
       .wifi_settings = s_runtime->wifi_settings,
@@ -394,7 +413,6 @@ static void h2loader_startup_worker(void* user) {
 
   (void)user;
 
-  int rc;
   rc = h2_loader_pal_device_uid(s_runtime->device_identity, device_uid);
   if (rc != H2_PAL_OK) {
     record_startup_error("device_uid", rc);
@@ -421,7 +439,7 @@ static void h2loader_startup_worker(void* user) {
   }
   const h2_device_boot_policy_config_t boot = {
       .app_entry_path = config.package.app_entry_path,
-      .fs = s_runtime->fs,
+      .fs = install_fs,
       .pref = s_runtime->pref,
       .image = s_runtime->image,
       .power = config.power,
@@ -493,8 +511,8 @@ static void h2loader_startup_worker(void* user) {
       record_startup_error("startup_lock", rc);
       wait_forever();
     }
-    rc = try_mount_startup_file_points();
-    if (rc == H2_PAL_OK) {
+    rc = volatile_stage ? H2_PAL_OK : try_mount_startup_file_points();
+    if (!volatile_stage && rc == H2_PAL_OK) {
       emergency_uart_write_string(0,
                                   "H2_BK_H2LOADER_STEP stage=mount rc=0\r\n");
 
@@ -514,7 +532,7 @@ static void h2loader_startup_worker(void* user) {
       }
       emergency_uart_write_string(
           0, "H2_BK_H2LOADER_STEP stage=publish_recover rc=0\r\n");
-    } else {
+    } else if (rc != H2_PAL_OK) {
       record_startup_error("mount", rc);
       int unlock_rc = loader_failed_attempt(&s_h2loader, s_runtime->sync,
                                             s_h2loader_operation_mutex, rc);

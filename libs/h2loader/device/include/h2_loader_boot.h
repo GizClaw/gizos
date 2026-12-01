@@ -186,6 +186,10 @@ typedef struct h2_loader_config {
   void (*on_event)(void* user, h2_loader_startup_event_t event, int code);
   void* disruptive_user;
   int (*before_disruptive)(void* user, h2_loader_disruptive_action_t action);
+  /** With a volatile Stage filesystem, accept image-only App packages in P1.
+   * Upgrade installs and verifies P2 in the current boot. An uninstalled
+   * candidate is discarded on reset; durable P2 metadata is unchanged. */
+  bool volatile_app_stage;
 } h2_loader_config_t;
 
 typedef struct h2_loader {

@@ -4,6 +4,9 @@
 #include "h2_loader_metadata.h"
 #include "h2_loader_package.h"
 
+#define H2_LOADER_STAGE_TMP_PATH H2_LOADER_DEFAULT_PACKAGE_PATH ".tmp"
+#define H2_LOADER_STAGE_PREV_PATH H2_LOADER_DEFAULT_PACKAGE_PATH ".prev"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -77,6 +80,12 @@ int h2_loader_stage_publish(h2_loader_package_t* package,
 int h2_loader_stage_commit_inspection(
     const h2_pal_pref_api_t* pref, uint64_t package_size,
     const char* package_checksum,
+    const h2_loader_package_inspection_t* inspection,
+    h2_loader_metadata_t* out_stage);
+
+/** Build Stage metadata from already verified bytes without persisting it. */
+int h2_loader_stage_metadata_from_inspection(
+    uint64_t package_size, const char* package_checksum,
     const h2_loader_package_inspection_t* inspection,
     h2_loader_metadata_t* out_stage);
 

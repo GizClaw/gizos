@@ -154,6 +154,8 @@ typedef struct h2_loader_package_config {
   h2_bundle_clear_data_fn clear_data;
   void* clear_data_user;
   uint32_t app_partition_id;
+  /** Require a managed image without external data and skip /data updates. */
+  int image_only;
   void* progress_user;
   h2_loader_install_progress_fn progress;
 } h2_loader_package_config_t;
