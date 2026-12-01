@@ -32,6 +32,8 @@
 #define H2_H202_MFG_STAGE_PREV_PATH "/dl/update.tar.zlib.prev"
 #define H2_H202_MFG_RETRY_DELAY_MS 10000u
 #define H2_H202_MFG_SD_POLL_MS 250u
+#define H2_H202_MFG_SD_CHECK_KEY "h202_sd_check"
+#define H2_H202_MFG_SD_CHECK_PASSED 1u
 #define H2_H202_MFG_FLASH_SECTOR_SIZE 4096u
 #define H2_H202_MFG_COREDUMP_ADDR H2_H202_COREDUMP_ADDR
 #define H2_H202_MFG_COREDUMP_SIZE H2_H202_COREDUMP_SIZE
@@ -310,9 +312,59 @@ static void start_loader(char device_uid[13]) {
   if (rc != H2_PAL_OK) fail("initialization_unlock", rc);
 }
 
-/* The entry owns this first test. Boot and management both need the card
- * before any package I/O, so UART is already available while we wait. */
+/* Keep this result separate from the MFG service's one-shot progress. */
+static int access_sd_check_marker(h2_pal_pref_open_mode_t mode,
+                                  uint32_t* marker) {
+  h2_pal_pref_namespace_t* ns = NULL;
+  int rc =
+      h2_pal_pref_open(s_runtime->pref, H2_LOADER_PREF_NAMESPACE, mode, &ns);
+  if (mode == H2_PAL_PREF_OPEN_READ_ONLY && rc == H2_PAL_ERR_NOT_FOUND) {
+    *marker = 0u;
+    return H2_PAL_OK;
+  }
+  if (rc != H2_PAL_OK) return rc;
+  if (ns == NULL || ns->close == NULL) return H2_PAL_ERR_UNSUPPORTED;
+
+  if (mode == H2_PAL_PREF_OPEN_READ_ONLY) {
+    rc = ns->get_u32 != NULL ? ns->get_u32(ns, H2_H202_MFG_SD_CHECK_KEY, marker)
+                             : H2_PAL_ERR_UNSUPPORTED;
+    if (rc == H2_PAL_ERR_NOT_FOUND) {
+      *marker = 0u;
+      rc = H2_PAL_OK;
+    }
+  } else {
+    rc = ns->set_u32 != NULL && ns->commit != NULL
+             ? ns->set_u32(ns, H2_H202_MFG_SD_CHECK_KEY,
+                           H2_H202_MFG_SD_CHECK_PASSED)
+             : H2_PAL_ERR_UNSUPPORTED;
+    if (rc == H2_PAL_OK) rc = ns->commit(ns);
+  }
+  const int close_rc = ns->close(ns);
+  return rc == H2_PAL_OK ? close_rc : rc;
+}
+
+static void wait_for_sd_check_marker(h2_pal_pref_open_mode_t mode,
+                                     uint32_t* marker) {
+  for (;;) {
+    int rc = h2_pal_mutex_lock(s_runtime->sync, s_operation);
+    if (rc != H2_PAL_OK) fail("sd_pref_lock", rc);
+    rc = access_sd_check_marker(mode, marker);
+    if (rc != H2_PAL_OK) (void)h2_loader_set_last_result(&s_loader, rc);
+    const int unlock = h2_pal_mutex_unlock(s_runtime->sync, s_operation);
+    if (unlock != H2_PAL_OK) fail("sd_pref_unlock", unlock);
+    if (rc == H2_PAL_OK) return;
+    printf("H202_MFG_SD_PREF mode=%s rc=%d\r\n",
+           mode == H2_PAL_PREF_OPEN_READ_ONLY ? "read" : "write", rc);
+    rtos_delay_milliseconds(H2_H202_MFG_RETRY_DELAY_MS);
+  }
+}
+
+/* Factory qualification may format the card. Wait for a definitive lookup
+ * before checking it. Loader startup prepares its mounts on every boot. */
 static void run_sd_check(void) {
+  uint32_t marker = 0u;
+  wait_for_sd_check_marker(H2_PAL_PREF_OPEN_READ_ONLY, &marker);
+  if (marker == H2_H202_MFG_SD_CHECK_PASSED) return;
   const h2_h202_mfg_profile_t* profile = &h2_h202_mfg_profile;
   bool waiting_for_card = false;
   bool wait_for_removal = false;
@@ -344,6 +396,7 @@ static void run_sd_check(void) {
     if (unlock != H2_PAL_OK) fail("sd_unlock", unlock);
     printf("H202_MFG_SD stage=2 rc=%d\r\n", rc);
     if (rc == H2_PAL_OK) {
+      wait_for_sd_check_marker(H2_PAL_PREF_OPEN_READ_WRITE, NULL);
       (void)h2_h202_mfg_startup_feedback(&s_startup_audio, s_runtime, profile,
                                          H2_H202_MFG_COLOR_GREEN,
                                          H2_H202_MFG_PROMPT_SD_PASSED);

@@ -50,9 +50,11 @@ const h2_h202_mfg_profile_t h2_h202_mfg_profile = {0};
 static jmp_buf stopped;
 static struct {
   unsigned locked, locks, unlocks, uart, service, retries, validations;
-  unsigned mounts, publish_stats, identities, storage_calls;
+  unsigned mounts, data_mounts, publish_stats, identities, storage_calls;
   unsigned sd_insert, sd_passed, sd_failed, polls;
+  unsigned sd_marker_reads, sd_marker_writes, sd_pref_retries, missing_dl;
   bool sd_present;
+  bool sd_already_passed, sd_marker_pending, fail_sd_read, fail_sd_commit;
   bool active, fail_reset, fail_validation, fail_dl, fail_data, fail_publish;
   bool initial_failure, current_revision;
 } f;
@@ -83,6 +85,18 @@ static entry_t* find(const char* key, bool create) {
 
 static int close_ns(h2_pal_pref_namespace_t* n) {
   (void)n;
+  f.sd_marker_pending = false;
+  return H2_PAL_OK;
+}
+static int commit_pref(h2_pal_pref_namespace_t* n) {
+  (void)n;
+  if (f.sd_marker_pending) {
+    if (f.fail_sd_commit) return H2_PAL_ERR_IO;
+    entry_t* e = find(H2_H202_MFG_SD_CHECK_KEY, true);
+    e->scalar = true;
+    e->value = H2_H202_MFG_SD_CHECK_PASSED;
+    f.sd_marker_pending = false;
+  }
   return H2_PAL_OK;
 }
 static int get_blob(h2_pal_pref_namespace_t* n, const h2_pal_mem_api_t* mem,
@@ -109,6 +123,11 @@ static int set_blob(h2_pal_pref_namespace_t* n, const char* key,
 }
 static int get_u32(h2_pal_pref_namespace_t* n, const char* key, uint32_t* out) {
   (void)n;
+  if (strcmp(key, H2_H202_MFG_SD_CHECK_KEY) == 0) {
+    assert(f.uart == 1u && f.locked == 1u && f.storage_calls == 0u);
+    ++f.sd_marker_reads;
+    if (f.fail_sd_read) return H2_PAL_ERR_IO;
+  }
   if (f.active && strcmp(key, "mfg_acceptance_revision") == 0) {
     assert(f.locked == 1u);
     ++f.validations;
@@ -122,6 +141,14 @@ static int get_u32(h2_pal_pref_namespace_t* n, const char* key, uint32_t* out) {
 static int set_u32(h2_pal_pref_namespace_t* n, const char* key,
                    uint32_t value) {
   (void)n;
+  if (strcmp(key, H2_H202_MFG_SD_CHECK_KEY) == 0) {
+    assert(f.uart == 1u && f.locked == 1u && f.sd_passed == 0u);
+    assert(f.storage_calls > (unsigned)fail_storage_once);
+    assert(value == H2_H202_MFG_SD_CHECK_PASSED && !f.sd_marker_pending);
+    ++f.sd_marker_writes;
+    f.sd_marker_pending = true;
+    return H2_PAL_OK;
+  }
   entry_t* e = find(key, true);
   e->scalar = true;
   e->value = value;
@@ -191,6 +218,11 @@ static int mkdir_fs(void* user, const char* path) {
   (void)user;
   assert(f.locked == 1u && f.validations >= 2u && f.uart == 1u);
   ++f.mounts;
+  if (strcmp(path, "/data") == 0) ++f.data_mounts;
+  if (!f.sd_present && strcmp(path, "/dl") == 0) {
+    ++f.missing_dl;
+    return H2_PAL_ERR_UNAVAILABLE;
+  }
   if ((f.fail_dl && strcmp(path, "/dl") == 0) ||
       (f.fail_data && strcmp(path, "/data") == 0))
     return H2_PAL_ERR_IO;
@@ -253,10 +285,14 @@ static h2_pal_result_t test_sd_feedback(h2_h202_mfg_startup_audio_t* state,
     ++f.sd_insert;
   } else if (prompt == H2_H202_MFG_PROMPT_SD_FAILED) {
     assert(color == H2_H202_MFG_COLOR_RED && f.sd_present);
+    assert(find(H2_H202_MFG_SD_CHECK_KEY, false) == NULL);
     ++f.sd_failed;
   } else {
+    const entry_t* marker = find(H2_H202_MFG_SD_CHECK_KEY, false);
     assert(prompt == H2_H202_MFG_PROMPT_SD_PASSED &&
            color == H2_H202_MFG_COLOR_GREEN && f.sd_present);
+    assert(marker != NULL && marker->scalar &&
+           marker->value == H2_H202_MFG_SD_CHECK_PASSED);
     ++f.sd_passed;
   }
   return H2_PAL_OK;
@@ -379,12 +415,30 @@ void rtos_delay_milliseconds(uint32_t delay_ms) {
     return;
   }
   if (delay_ms == H2_H202_MFG_RETRY_DELAY_MS) {
+    if (f.fail_sd_read || f.fail_sd_commit) {
+      assert(f.uart == 1u && f.service == 0u && f.sd_passed == 0u);
+      assert(f.mounts == 0u && f.sd_pref_retries == 0u);
+      assert_recovery_available(false);
+      if (f.fail_sd_read) assert(f.storage_calls == 0u && f.polls == 0u);
+      if (f.fail_sd_commit) {
+        assert(f.storage_calls == 1u && !f.sd_marker_pending);
+        assert(find(H2_H202_MFG_SD_CHECK_KEY, false) == NULL);
+      }
+      f.fail_sd_read = f.fail_sd_commit = false;
+      ++f.sd_pref_retries;
+      return;
+    }
     assert(f.service == 0u && f.retries == 0u && f.validations == 2u);
-    assert_recovery_available(false);
-    assert_reboot_app_rejected();
+    assert_recovery_available(f.current_revision);
+    if (!f.current_revision) assert_reboot_app_rejected();
     assert((s_loader.force_command_mode != 0) == f.initial_failure);
     if (f.fail_dl || f.fail_data) assert(f.publish_stats == 0u);
     if (f.fail_publish) assert(f.publish_stats != 0u);
+    if (!f.sd_present) {
+      assert(f.missing_dl == 1u && f.mounts == 1u && f.publish_stats == 0u);
+      assert(s_loader.status.last_result == H2_PAL_ERR_UNAVAILABLE);
+      f.sd_present = true;
+    }
     ++f.retries;
     f.fail_reset = f.fail_validation = f.fail_dl = f.fail_data =
         f.fail_publish = false;
@@ -397,7 +451,7 @@ static h2_pal_result_t test_service_start(
     const h2_h202_mfg_service_config_t* config, h2_h202_mfg_service_t** out) {
   (void)out;
   assert(f.locked == 0u && f.uart == 1u && !s_loader.force_command_mode);
-  assert(f.sd_passed == 1u);
+  assert(f.sd_passed == (unsigned)!f.sd_already_passed);
   assert_recovery_available(f.current_revision);
   assert(config->progress_changed != NULL && config->progress_user == NULL);
   assert(h2_pal_mutex_lock(config->operation_sync, config->operation_mutex) ==
@@ -416,12 +470,11 @@ static h2_pal_result_t test_service_start(
   return H2_PAL_OK;
 }
 
-static void run_case(bool dl, bool data, bool publish, bool reset,
-                     bool validation, bool current_revision) {
+static void prepare_case(bool current_revision) {
   memset(&f, 0, sizeof(f));
   memset(store, 0, sizeof(store));
   ns = (h2_pal_pref_namespace_t){.close = close_ns,
-                                 .commit = close_ns,
+                                 .commit = commit_pref,
                                  .get_blob = get_blob,
                                  .set_blob = set_blob,
                                  .get_u32 = get_u32,
@@ -455,6 +508,27 @@ static void run_case(bool dl, bool data, bool publish, bool reset,
   if (!current_revision)
     assert(set_u32(&ns, "boot_intent", H2_LOADER_BOOT_INTENT_AUTO) ==
            H2_PAL_OK);
+}
+
+static void boot(void) {
+  s_runtime = NULL;
+  s_boot = (h2_device_boot_policy_t){0};
+  s_command = (h2_loader_command_t){0};
+  s_operation = NULL;
+  s_service = NULL;
+  s_startup_audio = (h2_h202_mfg_startup_audio_t){0};
+  f.active = true;
+  if (setjmp(stopped) == 0) mfg_entry(NULL);
+  assert(f.identities == 1u);
+  assert(f.uart == 1u && f.service == 1u && f.locked == 0u);
+  assert(f.locks == f.unlocks);
+  assert(f.validations == 2u + f.retries);
+  h2_loader_deinit(&s_loader);
+}
+
+static void run_case(bool dl, bool data, bool publish, bool reset,
+                     bool validation, bool current_revision) {
+  prepare_case(current_revision);
   f.fail_dl = dl;
   f.fail_data = data;
   f.fail_publish = publish;
@@ -463,19 +537,47 @@ static void run_case(bool dl, bool data, bool publish, bool reset,
   f.initial_failure = reset || validation;
   f.current_revision = current_revision;
   f.sd_present = !start_without_card;
-  f.active = true;
-  if (setjmp(stopped) == 0) mfg_entry(NULL);
-  assert(f.identities == 1u);
-  assert(f.uart == 1u && f.service == 1u && f.locked == 0u);
-  assert(f.locks == f.unlocks);
+  boot();
   assert(f.retries == (unsigned)(dl || data || publish || reset || validation));
   assert(f.storage_calls == 1u + (unsigned)fail_storage_once);
   assert(f.sd_insert ==
          (unsigned)start_without_card + (unsigned)fail_storage_once);
   assert(f.sd_passed == 1u && f.sd_failed == (unsigned)fail_storage_once);
-  assert(f.validations == 2u + f.retries);
-  h2_loader_deinit(&s_loader);
+  assert(f.sd_marker_reads == 1u && f.sd_marker_writes == 1u);
 }
+
+static void test_sd_check_persistence(void) {
+  prepare_case(true);
+  f.current_revision = true;
+  f.sd_present = true;
+  f.fail_sd_commit = true;
+  boot();
+  assert(f.storage_calls == 1u && f.sd_passed == 1u);
+  assert(f.sd_pref_retries == 1u && f.sd_marker_writes == 2u);
+
+  /* Reset volatile state and keep the same committed preference store. */
+  memset(&f, 0, sizeof(f));
+  f.current_revision = true;
+  f.sd_already_passed = true;
+  f.fail_sd_read = true;
+  boot();
+  assert(f.sd_marker_reads == 2u && f.sd_pref_retries == 1u);
+  assert(f.storage_calls == 0u && f.polls == 0u && f.sd_marker_writes == 0u);
+  assert(f.sd_insert == 0u && f.sd_failed == 0u && f.sd_passed == 0u);
+  assert(f.missing_dl == 1u && f.retries == 1u && f.mounts >= 3u);
+  assert(f.data_mounts != 0u && f.publish_stats != 0u);
+
+  memset(&f, 0, sizeof(f));
+  f.current_revision = true;
+  f.sd_already_passed = true;
+  f.sd_present = true;
+  boot();
+  assert(f.sd_marker_reads == 1u && f.sd_marker_writes == 0u);
+  assert(f.storage_calls == 0u && f.polls == 0u && f.sd_passed == 0u);
+  assert(f.retries == 0u && f.mounts >= 2u && f.data_mounts != 0u);
+  assert(f.publish_stats != 0u);
+}
+
 int main(void) {
   run_case(true, false, false, false, false, false);
   run_case(false, true, false, false, false, false);
@@ -491,6 +593,7 @@ int main(void) {
   fail_storage_once = true;
   run_case(false, false, false, false, false, false);
   fail_storage_once = false;
+  test_sd_check_persistence();
   puts("H202 MFG launcher startup regression passed");
   return 0;
 }
