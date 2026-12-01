@@ -15,4 +15,5 @@ typedef struct {
 esp_err_t spi_bus_initialize(spi_host_device_t host,
                              const spi_bus_config_t* cfg,
                              spi_common_dma_t dma_chan);
+esp_err_t spi_bus_free(spi_host_device_t host);
 #endif
