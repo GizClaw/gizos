@@ -48,6 +48,7 @@
 #include "hal/h2_pal_wifi_csi.h"
 #include "hal/h2_pal_wifi_settings.h"
 #include "hal/h2_pal_ble.h"
+#include "hal/h2_pal_bt_audio_sink.h"
 #include "hal/h2_pal_modem.h"
 #include "os/h2_pal_serial_host.h"
 #include "hal/h2_pal_uart_io_stream.h"

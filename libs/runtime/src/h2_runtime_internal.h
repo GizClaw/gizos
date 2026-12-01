@@ -351,6 +351,7 @@ struct h2_runtime_private {
   h2_pal_wifi_csi_api_t wifi_csi_proxy;
   h2_pal_wifi_settings_api_t wifi_settings_proxy;
   h2_pal_ble_host_api_t ble_host_proxy;
+  h2_pal_bt_audio_sink_api_t bt_audio_sink_proxy;
   h2_pal_modem_api_t modem_proxy;
   h2_pal_power_api_t power_proxy;
   h2_pal_camera_api_t camera_proxy;

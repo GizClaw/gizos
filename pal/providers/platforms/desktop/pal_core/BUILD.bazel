@@ -193,7 +193,10 @@ filegroup(
 cc_library(
     name = "core_test_support",
     testonly = True,
-    visibility = ["//libs:__subpackages__"],
+    visibility = [
+        "//libs:__subpackages__",
+        "//native_component_src/bk7258/ap/h2_pal_bt_audio_sink:__pkg__",
+    ],
     deps = [":core"],
 )
 

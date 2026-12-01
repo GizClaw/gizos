@@ -1018,6 +1018,47 @@ static void test_runtime_optional_stream(void) {
   assert(calls == 1u); /* Deinit never releases a borrowed physical console. */
 }
 
+static h2_pal_result_t test_sink_info(void* user,
+                                      h2_pal_bt_audio_sink_info_t* out) {
+  ++*(unsigned*)user;
+  out->negotiated_pcm = true;
+  return H2_PAL_OK;
+}
+
+static void test_runtime_optional_sink(void) {
+  test_runtime_env_t env;
+  test_env_init(&env);
+  h2_runtime_config_t config = test_runtime_config(&env);
+  h2_runtime_t* runtime = NULL;
+  assert(h2_runtime_init(&config, &runtime) == H2_PAL_OK);
+  assert(runtime->bt_audio_sink != NULL);
+  h2_pal_bt_audio_sink_info_t info = {0};
+  assert(h2_pal_bt_audio_sink_get_info(runtime->bt_audio_sink, &info) ==
+         H2_PAL_OK);
+  assert(!info.negotiated_pcm && !info.pcm_16khz_mono);
+  const h2_pal_bt_audio_sink_config_t sink_config = {.name = "Sink"};
+  h2_pal_bt_audio_sink_session_t* session = NULL;
+  assert(h2_pal_bt_audio_sink_open(runtime->bt_audio_sink, &sink_config,
+                                   &session) == H2_PAL_ERR_UNSUPPORTED);
+  assert(session == NULL);
+  h2_runtime_deinit(runtime);
+
+  unsigned calls = 0;
+  static const h2_pal_bt_audio_sink_vtable_t vtable = {.get_info =
+                                                           test_sink_info};
+  h2_pal_bt_audio_sink_api_t sink = {.user = &calls, .vtable = &vtable};
+  config.bt_audio_sink = &sink;
+  assert(h2_runtime_init(&config, &runtime) == H2_PAL_OK);
+  assert(runtime->bt_audio_sink != &sink && calls == 0);
+  sink.user = NULL;
+  sink.vtable = NULL;
+  assert(h2_pal_bt_audio_sink_get_info(runtime->bt_audio_sink, &info) ==
+         H2_PAL_OK);
+  assert(calls == 1 && info.negotiated_pcm);
+  h2_runtime_deinit(runtime);
+  assert(calls == 1);
+}
+
 static void test_runtime_capabilities_are_bound_at_init(void) {
   test_runtime_env_t env;
   test_env_init(&env);
@@ -5711,6 +5752,7 @@ int main(void) {
   test_runtime_device_identity_provider();
   test_runtime_image_provider();
   test_runtime_optional_stream();
+  test_runtime_optional_sink();
   test_runtime_capabilities_are_bound_at_init();
   test_runtime_rejects_incomplete_video_decoder();
   test_runtime_rejects_missing_wifi_csi();

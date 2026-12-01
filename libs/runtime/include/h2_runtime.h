@@ -83,6 +83,9 @@ typedef struct h2_runtime_config {
   const h2_pal_wifi_csi_api_t* wifi_csi;
   const h2_pal_wifi_settings_api_t* wifi_settings;
   const h2_pal_ble_host_api_t* ble_host;
+  /** Optional Sink API. Runtime copies the descriptor or binds unsupported.
+   * Its user context and vtable are borrowed through Runtime teardown. */
+  const h2_pal_bt_audio_sink_api_t* bt_audio_sink;
   const h2_pal_modem_api_t* modem;
 
   const h2_pal_power_api_t* power;
@@ -177,6 +180,8 @@ struct h2_runtime {
   const h2_pal_wifi_csi_api_t* wifi_csi;
   const h2_pal_wifi_settings_api_t* wifi_settings;
   const h2_pal_ble_host_api_t* ble_host;
+  /** Always bound after initialization. The caller manages Sink sessions. */
+  const h2_pal_bt_audio_sink_api_t* bt_audio_sink;
   const h2_pal_modem_api_t* modem;
 
   const h2_pal_power_api_t* power;

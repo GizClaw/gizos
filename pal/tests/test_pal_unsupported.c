@@ -264,7 +264,21 @@ static void test_image_and_boot_contracts(void) {
          H2_PAL_ERR_UNSUPPORTED);
 }
 
+static void test_bt_audio_sink_unsupported(void) {
+  const h2_pal_bt_audio_sink_api_t* api =
+      h2_pal_unsupported_bt_audio_sink_api();
+  h2_pal_bt_audio_sink_info_t info = {true, true};
+  assert(h2_pal_bt_audio_sink_get_info(api, &info) == H2_PAL_OK);
+  assert(!info.negotiated_pcm && !info.pcm_16khz_mono);
+  const h2_pal_bt_audio_sink_config_t config = {.name = "Sink"};
+  h2_pal_bt_audio_sink_session_t* session = NULL;
+  assert(h2_pal_bt_audio_sink_open(api, &config, &session) ==
+         H2_PAL_ERR_UNSUPPORTED);
+  assert(session == NULL);
+}
+
 int main(void) {
+  test_bt_audio_sink_unsupported();
   test_identity_and_memory_contracts();
   test_image_and_boot_contracts();
   assert(h2_pal_fs_prepare(h2_pal_unsupported_fs_api(), "/data") ==

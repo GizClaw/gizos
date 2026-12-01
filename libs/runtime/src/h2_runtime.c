@@ -515,6 +515,10 @@ h2_pal_result_t h2_runtime_init(const h2_runtime_config_t* config,
   H2_RUNTIME_BIND_PROXY(wifi_csi);
   H2_RUNTIME_BIND_PROXY(wifi_settings);
   H2_RUNTIME_BIND_PROXY(ble_host);
+  private_state->bt_audio_sink_proxy =
+      *(config->bt_audio_sink != NULL ? config->bt_audio_sink
+                                      : h2_pal_unsupported_bt_audio_sink_api());
+  runtime->bt_audio_sink = &private_state->bt_audio_sink_proxy;
   H2_RUNTIME_BIND_PROXY(modem);
   H2_RUNTIME_BIND_PROXY(power);
   H2_RUNTIME_BIND_PROXY(camera);
