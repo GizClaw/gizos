@@ -472,11 +472,6 @@ static int run_display_and_speaker(test_context_t* context,
         .channels = 1u,
         .sample_format = H2_AUDIO_SAMPLE_S16LE,
     };
-    // The writer stalls longer than the first 20 ms frame; the start lead
-    // must still cover it.
-    if (offset == 320u)
-      (void)h2_pal_time_sleep_ms(h2_web_platform_time_api(context->platform),
-                                 50u);
     rc = (h2_pal_result_t)h2_pal_audio_track_write(track, &frame, 2000u);
     if (rc != H2_PAL_OK) break;
     written_samples += 320u;
@@ -494,12 +489,11 @@ static int run_display_and_speaker(test_context_t* context,
       detail, sizeof(detail),
       "rc=%d samples=%zu write_ms=%.0f total_ms=%.0f block=%d dry=%d", rc,
       written_samples, write_ms, total_ms, would_block, ran_dry);
-  // One second of PCM: writes are throttled to the queue depth and drain
-  // returns only once playback reached the end.
+  // Check real playback pacing and drain. The fake-clock platform test
+  // checks the underrun boundary without relying on host scheduling.
   STEP_CHECK("speaker",
              rc == H2_PAL_OK && written_samples == 16000u && would_block &&
-                 !ran_dry && write_ms >= 500.0 && total_ms >= 950.0 &&
-                 total_ms < 2500.0,
+                 write_ms >= 500.0 && total_ms >= 950.0 && total_ms < 2500.0,
              detail);
   STEP_CHECK("speaker",
              h2_pal_audio_track_close(track) == H2_PAL_OK &&
