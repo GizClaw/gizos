@@ -51,6 +51,7 @@ int h2_esp_board_h2loader_fs_init(h2_pal_fs_api_t* fs);
 int h2_esp_board_h2loader_fs_deinit(void);
 int h2_esp_board_fs_mount(const char* path);
 int h2_esp_board_fs_unmount(const char* path);
+int h2_esp_board_fs_prepare(const char* path);
 int h2_esp_board_fs_clear(const char* path);
 int h2_esp_board_fs_mount_all(void);
 int h2_esp_board_fs_unmount_all(void);

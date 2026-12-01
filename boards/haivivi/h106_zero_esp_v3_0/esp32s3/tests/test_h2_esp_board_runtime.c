@@ -61,6 +61,9 @@ static unsigned s_arena_init_calls;
 static unsigned s_fs_prepare_calls;
 static h2_pal_result_t s_fs_prepare_result;
 static const char* s_fs_prepare_path;
+static unsigned s_provider_prepare_calls;
+static h2_pal_result_t s_provider_prepare_result;
+static const char* s_provider_prepare_path;
 static esp_err_t s_mac_result;
 static bool s_mac_zero;
 
@@ -79,6 +82,9 @@ static void reset_stubs(void) {
   s_fs_prepare_calls = 0;
   s_fs_prepare_result = H2_PAL_OK;
   s_fs_prepare_path = NULL;
+  s_provider_prepare_calls = 0u;
+  s_provider_prepare_result = H2_PAL_OK;
+  s_provider_prepare_path = NULL;
   s_mac_result = ESP_OK;
   s_mac_zero = false;
 }
@@ -132,6 +138,17 @@ static const h2_pal_fs_vtable_t s_provider_fs_vtable = {
     .clear = provider_fs_clear,
 };
 
+static h2_pal_result_t provider_fs_prepare(void* user, const char* path) {
+  assert(user == s_fs_user && path == s_provider_prepare_path);
+  ++s_provider_prepare_calls;
+  return s_provider_prepare_result;
+}
+
+static const h2_pal_fs_vtable_t s_preparing_provider_fs_vtable = {
+    .clear = provider_fs_clear,
+    .prepare = provider_fs_prepare,
+};
+
 /* ---- link-only stubs --------------------------------------------------- */
 
 static h2_corehttp_t* const S_FAKE_HTTP =
@@ -149,11 +166,16 @@ h2_pal_result_t h2_corehttp_create(const h2_corehttp_config_t* config,
 
 int h2_esp_board_fs_init(h2_pal_fs_api_t* fs) {
   assert(s_arena_init_calls == 1u);
-  *fs = (h2_pal_fs_api_t){.user = s_fs_user, .vtable = &s_provider_fs_vtable};
+  *fs = (h2_pal_fs_api_t){
+      .user = s_fs_user,
+      .vtable = s_provider_prepare_path != NULL
+                    ? &s_preparing_provider_fs_vtable
+                    : &s_provider_fs_vtable,
+  };
   return H2_PAL_OK;
 }
 
-int h2_esp_board_fs_mount(const char* path) {
+int h2_esp_board_fs_prepare(const char* path) {
   ++s_fs_prepare_calls;
   assert(strcmp(path, "/dl") == 0 || strcmp(path, "/data") == 0);
   s_fs_prepare_path = path;
@@ -319,10 +341,35 @@ static void test_loader_file_points_prepare_without_clearing_data(void) {
   assert(s_fs_prepare_calls == 4u);
   assert(h2_pal_fs_prepare(config.fs, "/data-other") ==
          H2_PAL_FS_ERR_UNSUPPORTED);
-  assert(h2_pal_fs_prepare(config.fs, NULL) == H2_PAL_FS_ERR_INVALID_ARG);
+  assert(config.fs->vtable->prepare(config.fs->user, NULL) ==
+         H2_PAL_FS_ERR_INVALID_ARG);
+  assert(config.fs->vtable->prepare(config.fs->user, "") ==
+         H2_PAL_FS_ERR_INVALID_ARG);
   assert(s_fs_prepare_calls == 4u);
   assert(s_fs_clear_calls == 0 && s_provider_clear_calls == 0);
   assert(h2_esp_board_runtime_deinit() == H2_PAL_OK);
+}
+
+static void test_fs_prepare_preserves_provider_after_reconfiguration(void) {
+  const char owned[] = "/data/config/item";
+  const char download[] = "/dl/cache/file";
+  int users[2] = {0};
+  for (unsigned round = 0u; round < 2u; ++round) {
+    reset_stubs();
+    s_fs_user = &users[round];
+    s_provider_prepare_path = round == 0u ? owned : download;
+    s_provider_prepare_result = round == 0u ? H2_PAL_OK : H2_PAL_ERR_TIMEOUT;
+    h2_runtime_config_t config;
+    assert(h2_esp_board_runtime_config(&config) == H2_PAL_OK);
+    assert(h2_pal_fs_prepare(config.fs, s_provider_prepare_path) ==
+           s_provider_prepare_result);
+    assert(h2_esp_board_runtime_config(&config) == H2_PAL_OK);
+    assert(h2_pal_fs_prepare(config.fs, s_provider_prepare_path) ==
+           s_provider_prepare_result);
+    assert(s_provider_prepare_calls == 2u && s_fs_prepare_calls == 0u);
+    assert(s_fs_clear_calls == 0 && s_provider_clear_calls == 0);
+    assert(h2_esp_board_runtime_deinit() == H2_PAL_OK);
+  }
 }
 
 static void test_fs_clear_keeps_provider_after_reconfiguration(void) {
@@ -407,6 +454,7 @@ int main(void) {
   test_first_error_wins_over_later_failures();
   test_later_failure_is_reported_when_audio_succeeds();
   test_fs_clear_routes_owned_paths();
+  test_fs_prepare_preserves_provider_after_reconfiguration();
   test_loader_file_points_prepare_without_clearing_data();
   test_fs_clear_keeps_provider_after_reconfiguration();
   for (unsigned mode = 0u; mode < 2u; ++mode) {
