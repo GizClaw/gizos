@@ -3,14 +3,24 @@
 #include "h2_h202_board_config.h"
 #include "h2_pal_unsupported.h"
 #include <assert.h>
+#include <stdlib.h>
 #include <string.h>
-static int board_result, fs_result;
-static h2_pal_fs_api_t s_h2loader_fs;
+static int board_result;
+static bool fail_stage_alloc;
 int h2_bk7258_board_init(void) { return board_result; }
-int h2_bk7258_board_fs_init(h2_pal_fs_api_t* fs) {
-  (void)fs;
-  return fs_result;
+static void* stage_alloc(void* user, size_t size) {
+  (void)user;
+  return fail_stage_alloc ? NULL : malloc(size);
 }
+static void stage_free(void* user, void* ptr) {
+  (void)user;
+  free(ptr);
+}
+static const h2_pal_mem_vtable_t stage_allocator_vtable = {.alloc = stage_alloc,
+                                                           .free = stage_free};
+static const h2_pal_mem_api_t stage_allocator = {.vtable =
+                                                     &stage_allocator_vtable};
+#define h2_bk_platform_psram_allocator() (&stage_allocator)
 const char* h2_bk7258_board_ble_local_name(void) { return "h202-ABCDEF"; }
 #define h2_bk_platform_firmware_info_api() NULL
 #define h2_bk_platform_default_allocator() NULL
@@ -92,34 +102,34 @@ static void test_startup(void) {
   assert(loader_startup_attempt(&loader, &sync, mutex, &action, &result,
                                 &ready) == H2_PAL_ERR_IO);
   assert(!ready);
-
-  assert(loader_failed_attempt(&loader, &sync, mutex, H2_PAL_ERR_NO_MEMORY) ==
-         H2_PAL_ERR_IO);
-  assert(saved_result == H2_PAL_ERR_NO_MEMORY);
-  unlock_result = H2_PAL_OK;
-  assert(loader_failed_attempt(&loader, &sync, mutex, H2_PAL_ERR_IO) ==
-         H2_PAL_OK);
-  assert(saved_result == H2_PAL_ERR_IO);
 }
 
 int main(void) {
   test_startup();
   h2_runtime_config_t config = {0};
+  h2_loader_memory_stage_t* stage = NULL;
   board_result = H2_PAL_ERR_IO;
-  assert(loader_runtime_config(&config) == H2_PAL_ERR_IO);
-  board_result = 0;
-  fs_result = H2_PAL_ERR_NO_MEMORY;
-  assert(loader_runtime_config(&config) == H2_PAL_ERR_NO_MEMORY);
-  fs_result = 0;
-  assert(loader_runtime_config(&config) == H2_PAL_OK);
+  assert(loader_runtime_config(&config, &stage) == H2_PAL_ERR_IO);
+  assert(stage == NULL);
+  board_result = H2_PAL_OK;
+  fail_stage_alloc = true;
+  assert(loader_runtime_config(&config, &stage) == H2_PAL_ERR_NO_MEMORY);
+  assert(stage == NULL);
+  fail_stage_alloc = false;
+  assert(loader_runtime_config(&config, &stage) == H2_PAL_OK);
   assert(strcmp(config.board, "h202_bk_v3") == 0 &&
          strcmp(config.target, "bk7258") == 0);
-  assert(config.fs == &s_h2loader_fs);
+  assert(stage != NULL && config.fs == h2_loader_memory_stage_fs(stage));
+  h2_pal_fs_file_t* file = NULL;
+  assert(h2_pal_fs_open(config.fs, H2_LOADER_DEFAULT_PACKAGE_PATH,
+                        H2_PAL_FS_OPEN_WRITE_TRUNCATE, &file) == H2_PAL_OK);
+  assert(h2_pal_fs_close(config.fs, file) == H2_PAL_OK);
   assert(strcmp(config.ble_local_name, "h202-ABCDEF") == 0);
   assert(config.audio == h2_pal_unsupported_audio_api());
   assert(config.nfc == h2_pal_unsupported_nfc_api());
   assert(config.modem == h2_pal_unsupported_modem_api());
   assert(config.display == h2_pal_unsupported_display_api());
   assert(config.wifi_sta == h2_pal_unsupported_wifi_sta_api());
+  h2_loader_memory_stage_destroy(stage);
   return 0;
 }

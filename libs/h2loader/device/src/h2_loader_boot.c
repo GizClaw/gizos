@@ -1092,8 +1092,8 @@ static int install_volatile_stage(h2_loader_t* loader,
     rc = transition(transition_user);
     if (rc != H2_PAL_OK) return fail_recovery(loader, rc);
   }
-  /* Invalidate any older SD package before replacing P2. The next SD boot
-   * removes the stale package through the ordinary Stage recovery path. */
+  /* Invalidate persisted Stage metadata before replacing P2. SD-based
+   * recovery can then discard any package left by an earlier boot. */
   rc = h2_loader_stage_begin(loader->config.pref);
   if (rc != H2_PAL_OK) return fail_recovery(loader, rc);
   rc = write_partition_2(loader, &inspection);
