@@ -297,12 +297,16 @@ static int partition_is_bootable(h2_loader_t* loader, uint32_t partition_id,
 int h2_loader_read_status(h2_loader_t* loader, h2_loader_status_t* out_status) {
   int rc;
   if (loader == NULL || out_status == NULL) return H2_PAL_ERR_INVALID_ARG;
-  const bool volatile_stage = loader->config.volatile_app_stage;
-  h2_loader_metadata_t stage;
-  if (volatile_stage) stage = loader->status.stage;
-  rc = read_pref_status(loader->config.pref, loader->config.package.allocator,
-                        !volatile_stage, out_status);
-  if (volatile_stage) out_status->stage = stage;
+  if (loader->config.volatile_app_stage) {
+    /* The status refresh may clear loader->status itself. */
+    const h2_loader_metadata_t stage = loader->status.stage;
+    rc = read_pref_status(loader->config.pref, loader->config.package.allocator,
+                          false, out_status);
+    out_status->stage = stage;
+  } else {
+    rc = h2_loader_read_pref_status(
+        loader->config.pref, loader->config.package.allocator, out_status);
+  }
   if (rc != H2_PAL_OK) return rc;
   status_from_config(&loader->config, out_status);
   rc = refresh_partitions(loader, out_status);
