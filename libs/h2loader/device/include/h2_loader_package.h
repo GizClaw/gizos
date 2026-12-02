@@ -168,8 +168,19 @@ typedef struct h2_loader_package {
   uint64_t pixa_total_bytes;
 } h2_loader_package_t;
 
+typedef enum h2_loader_data_policy {
+  H2_LOADER_DATA_INSTALL = 0,
+  H2_LOADER_DATA_IMAGE_ONLY,
+} h2_loader_data_policy_t;
+
 int h2_loader_package_init(h2_loader_package_t* package,
                            const h2_loader_package_config_t* config);
+/** An image-only package context has no data mount and rejects package data. */
+int h2_loader_package_init_with_data_policy(
+    h2_loader_package_t* package, const h2_loader_package_config_t* config,
+    h2_loader_data_policy_t policy);
+h2_loader_data_policy_t h2_loader_package_data_policy(
+    const h2_loader_package_t* package);
 /**
  * Removes interrupted replacement files without restoring an old candidate.
  *

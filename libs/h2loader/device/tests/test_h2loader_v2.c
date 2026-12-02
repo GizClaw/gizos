@@ -2191,7 +2191,23 @@ static void test_image_only_stage_installs_after_reboot(void) {
   assert(fixture.writer_finishes == 1u &&
          fixture.loader.status.partition_2.valid);
   assert(memcmp(fixture.partition_bytes[1], "firmware", 8u) == 0);
+  const h2_loader_metadata_t* installed = &fixture.loader.status.partition_2;
+  h2_loader_image_identity_t app =
+      identity(H2_LOADER_IMAGE_ROLE_APP, installed->image_checksum);
+  app.image_size = installed->image_size;
+  strcpy(app.version, installed->version);
+  strcpy(app.board, installed->board);
+  strcpy(app.target, installed->target);
   h2_loader_deinit(&fixture.loader);
+
+  /* The App uses the same Stage storage to finish the transaction. */
+  assert(h2_loader_finalize_active_app(
+             &fixture.pref, &fixture.mem, &storage.api,
+             H2_LOADER_DEFAULT_PACKAGE_PATH, &app, 2u, 2u) == H2_PAL_OK);
+  h2_pal_fs_stat_t stat;
+  assert(h2_pal_fs_stat(&storage.api, H2_LOADER_DEFAULT_PACKAGE_PATH, &stat) ==
+         H2_PAL_ERR_NOT_FOUND);
+  assert(!find_record(&fixture, "stage")->present);
   assert(h2_app_test_fs_deinit(&storage) == H2_PAL_OK);
 }
 

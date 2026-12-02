@@ -272,8 +272,11 @@ static void run_case(int same_app, int same_data, int broken_member,
                                        .clear_data_user = &f};
   h2_loader_package_t package;
   h2_loader_package_inspection_t inspection;
-  assert(h2_loader_package_init(&package, &config) == H2_PAL_OK);
-  if (image_only) package.config.installed_checksum_path = NULL;
+  const h2_loader_data_policy_t policy =
+      image_only ? H2_LOADER_DATA_IMAGE_ONLY : H2_LOADER_DATA_INSTALL;
+  assert(h2_loader_package_init_with_data_policy(&package, &config, policy) ==
+         H2_PAL_OK);
+  assert(h2_loader_package_data_policy(&package) == policy);
   const int inspected = h2_loader_package_inspect_path(
       &package, package.config.package_path, &inspection);
   if (image_only && has_data) {

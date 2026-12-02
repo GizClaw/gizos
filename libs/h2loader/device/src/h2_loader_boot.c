@@ -860,14 +860,15 @@ static int mount_file_points(h2_loader_t* loader) {
   int rc;
   if (loader->config.mount_file_point == NULL) return H2_PAL_OK;
   rc = loader->config.mount_file_point(loader->config.mount_user, "/dl");
-  if (rc == H2_PAL_OK &&
-      loader->package.config.installed_checksum_path != NULL) {
+  if (rc == H2_PAL_OK && h2_loader_package_data_policy(&loader->package) ==
+                             H2_LOADER_DATA_INSTALL) {
     rc = loader->config.mount_file_point(loader->config.mount_user, "/data");
   }
   return rc;
 }
 
-int h2_loader_init(h2_loader_t* loader, const h2_loader_config_t* config) {
+static int loader_init(h2_loader_t* loader, const h2_loader_config_t* config,
+                       h2_loader_data_policy_t policy) {
   int rc;
   if (loader == NULL || config == NULL || config->package.fs == NULL ||
       config->package.allocator == NULL || config->pref == NULL ||
@@ -911,7 +912,8 @@ int h2_loader_init(h2_loader_t* loader, const h2_loader_config_t* config) {
     return atomic_rc == H2_ATOMIC_UNSUPPORTED ? H2_PAL_ERR_UNSUPPORTED
                                               : H2_PAL_ERR_NO_MEMORY;
   }
-  rc = h2_loader_package_init(&loader->package, &loader->config.package);
+  rc = h2_loader_package_init_with_data_policy(&loader->package,
+                                               &loader->config.package, policy);
   if (rc != H2_PAL_OK) {
     h2_loader_deinit(loader);
     return rc;
@@ -921,11 +923,13 @@ int h2_loader_init(h2_loader_t* loader, const h2_loader_config_t* config) {
   return rc;
 }
 
+int h2_loader_init(h2_loader_t* loader, const h2_loader_config_t* config) {
+  return loader_init(loader, config, H2_LOADER_DATA_INSTALL);
+}
+
 int h2_loader_init_image_only(h2_loader_t* loader,
                               const h2_loader_config_t* config) {
-  const int rc = h2_loader_init(loader, config);
-  if (rc == H2_PAL_OK) loader->package.config.installed_checksum_path = NULL;
-  return rc;
+  return loader_init(loader, config, H2_LOADER_DATA_IMAGE_ONLY);
 }
 
 void h2_loader_deinit(h2_loader_t* loader) {

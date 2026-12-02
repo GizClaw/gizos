@@ -575,7 +575,7 @@ static void h2loader_startup_worker(void* user) {
 static int loader_runtime_config(h2_runtime_config_t* config) {
   int rc = h2_bk7258_board_init();
   if (rc != H2_PAL_OK) return rc;
-  rc = h2_h202_board_stage_fs_init(&s_h2loader_fs);
+  rc = h2_h202_board_stage_fs_init(&s_h2loader_fs, H2_BK7258_DL_MOUNT_PATH);
   if (rc == H2_PAL_OK) rc = h2_bk_platform_boot_startup();
   if (rc != H2_PAL_OK) return rc;
   *config = (h2_runtime_config_t){

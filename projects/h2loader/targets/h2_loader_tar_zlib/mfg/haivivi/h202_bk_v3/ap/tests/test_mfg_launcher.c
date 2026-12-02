@@ -60,7 +60,7 @@ static struct {
   unsigned locked, locks, unlocks, uart, service, retries, validations;
   unsigned mounts, data_mounts, publish_stats, identities, storage_calls;
   unsigned sd_insert, sd_passed, sd_failed, polls;
-  unsigned sd_reads, sd_writes, sd_pref_retries, missing_dl;
+  unsigned sd_reads, sd_writes, sd_pref_retries, missing_tf_data;
   bool sd_present;
   bool sd_already_passed, sd_write_pending, fail_sd_read, fail_sd_commit;
   bool active, fail_reset, fail_validation, fail_dl, fail_data, fail_publish;
@@ -223,8 +223,8 @@ static int mkdir_fs(void* user, const char* path) {
   assert(f.locked == 1u && f.validations >= 2u && f.uart == 1u);
   ++f.mounts;
   if (strcmp(path, "/data") == 0) ++f.data_mounts;
-  if (!f.sd_present && strcmp(path, "/dl") == 0) {
-    ++f.missing_dl;
+  if (!f.sd_present && strcmp(path, "/data") == 0) {
+    ++f.missing_tf_data;
     return H2_PAL_ERR_UNAVAILABLE;
   }
   if ((f.fail_dl && strcmp(path, "/dl") == 0) ||
@@ -296,8 +296,11 @@ int h2_bk7258_board_wait_for_wakeup(uint32_t hold_ms) {
   (void)hold_ms;
   return H2_PAL_OK;
 }
-int h2_bk7258_board_runtime_config(h2_runtime_config_t* config) {
+int h2_h202_board_runtime_config_with_stage(h2_runtime_config_t* config,
+                                            const char* mount_path) {
+  assert(strcmp(mount_path, "/dl") == 0);
   memset(config, 0, sizeof(*config));
+  config->fs = &fs;
   return H2_PAL_OK;
 }
 bool h2_bk7258_board_sd_present(void) { return f.sd_present; }
@@ -347,7 +350,7 @@ static int test_boot_init(h2_device_boot_policy_t* state,
 }
 static int test_runtime_init(const h2_runtime_config_t* config,
                              h2_runtime_t** out) {
-  (void)config;
+  assert(config->fs == &fs);
   *out = &runtime;
   return H2_PAL_OK;
 }
@@ -469,7 +472,8 @@ void rtos_delay_milliseconds(uint32_t delay_ms) {
     if (f.fail_dl || f.fail_data) assert(f.publish_stats == 0u);
     if (f.fail_publish) assert(f.publish_stats != 0u);
     if (!f.sd_present) {
-      assert(f.missing_dl == 1u && f.mounts == 1u && f.publish_stats == 0u);
+      assert(f.missing_tf_data == 1u && f.mounts == 2u &&
+             f.publish_stats == 0u);
       assert(s_loader.status.last_result == H2_PAL_ERR_UNAVAILABLE);
       f.sd_present = true;
     }
@@ -612,7 +616,7 @@ static void test_sd_check_persistence(void) {
   assert(f.sd_reads == 2u && f.sd_pref_retries == 1u);
   assert(f.storage_calls == 0u && f.polls == 0u && f.sd_writes == 0u);
   assert(f.sd_insert == 0u && f.sd_failed == 0u && f.sd_passed == 0u);
-  assert(f.missing_dl == 1u && f.retries == 1u && f.mounts >= 3u);
+  assert(f.missing_tf_data == 1u && f.retries == 1u && f.mounts >= 3u);
   assert(f.data_mounts != 0u && f.publish_stats != 0u);
 
   memset(&f, 0, sizeof(f));

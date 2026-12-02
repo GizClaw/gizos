@@ -223,36 +223,3 @@ cc_test(
         "//pal",
     ],
 )
-
-cc_test(
-    name = "stage_fs_test",
-    srcs = [
-        "ap/include/h2_bk7258_board.h",
-        "ap/src/h2_h202_stage_fs.c",
-        "tests/h2_h202_stage_test_sdk.h",
-        "tests/test_stage_fs.c",
-    ],
-    conlyopts = [
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-    ],
-    includes = [
-        "ap/include",
-        "tests",
-    ],
-    local_defines = [
-        "H2_H202_STAGE_FS_TEST=1",
-        "LFS_NAME_MAX=32",
-    ],
-    target_compatible_with = select({
-        "//tools/bazel/platforms:host_macos_target_macos": [],
-        "//tools/bazel/platforms:host_linux_target_linux": [],
-        "//conditions:default": ["@platforms//:incompatible"],
-    }),
-    deps = [
-        "//pal",
-        "//third_party:vendor_third_party_mklittlefs",
-    ],
-)

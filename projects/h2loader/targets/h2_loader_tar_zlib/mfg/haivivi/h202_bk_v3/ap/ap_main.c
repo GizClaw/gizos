@@ -415,7 +415,8 @@ static void mfg_entry(void* user) {
       h2_h202_mfg_profile.controller.power_hold_ms);
   if (rc != H2_PAL_OK) fail("wake", rc);
   h2_runtime_config_t config;
-  rc = h2_bk7258_board_runtime_config(&config);
+  rc =
+      h2_h202_board_runtime_config_with_stage(&config, H2_BK7258_DL_MOUNT_PATH);
   if (rc == H2_PAL_OK) rc = h2_runtime_init(&config, &s_runtime);
   if (rc != H2_PAL_OK) fail("runtime_init", rc);
   /* Acknowledge the accepted boot before Core hashes the Loader image. */
