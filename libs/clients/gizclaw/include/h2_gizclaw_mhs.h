@@ -53,6 +53,14 @@ typedef struct h2_gizclaw_mhs_device {
   h2_pal_result_t (*write)(void* user, const h2_gizclaw_mhs_write_t* request,
                            h2_gizclaw_mhs_read_t* out_applied);
   void* user;
+  /** Writable fields advertised by client.rpc.methods.list. The list and its
+   * NUL-terminated strings are borrowed for the registration lifetime.
+   * Display and LED accept "brightness_percent", speaker accepts
+   * "volume_percent". Omit the list to advertise only read support for those
+   * types. Other types keep their direct RPC behavior without an advertisement.
+   * The write callback still owns request validation and execution. */
+  const char* const* write_fields;
+  size_t write_field_count;
 } h2_gizclaw_mhs_device_t;
 
 #ifdef __cplusplus

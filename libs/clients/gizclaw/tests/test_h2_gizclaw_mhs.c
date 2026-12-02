@@ -59,6 +59,12 @@ static void test_pal_only_speaker_mute(void) {
   assert(h2_gizclaw_mhs_builtins_internal(&builtin, builtins) == 1u);
   const h2_gizclaw_mhs_device_t* speaker = &builtins[0];
   assert(strcmp(speaker->id, "speaker.main") == 0 && speaker->write != NULL);
+  assert(speaker->write_field_count == 1u &&
+         strcmp(speaker->write_fields[0], "volume_percent") == 0);
+  h2_gizclaw_mhs_device_t read_only = *speaker;
+  read_only.write = NULL;
+  assert(h2_gizclaw_mhs_validate_internal(&read_only, 1u) ==
+         H2_PAL_ERR_INVALID_ARG);
   h2_gizclaw_mhs_write_t request;
   h2_gizclaw_mhs_read_t out;
 
@@ -217,12 +223,20 @@ static void test_modem_and_nfc(void) {
   for (size_t i = 0; i < sizeof(last->raw_data.bytes); ++i)
     last->raw_data.bytes[i] = (uint8_t)i;
   h2_gizclaw_mhs_device_t devices[] = {
-      {"modem.main", gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_MODEM, radio_read,
-       radio_write, &modem},
-      {"nfc.main", gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_NFC, radio_read,
-       radio_write, &nfc},
-      {"nfc.second", gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_NFC, radio_read, NULL,
-       &second}};
+      {.id = "modem.main",
+       .hwd = gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_MODEM,
+       .read = radio_read,
+       .write = radio_write,
+       .user = &modem},
+      {.id = "nfc.main",
+       .hwd = gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_NFC,
+       .read = radio_read,
+       .write = radio_write,
+       .user = &nfc},
+      {.id = "nfc.second",
+       .hwd = gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_NFC,
+       .read = radio_read,
+       .user = &second}};
   assert(h2_gizclaw_mhs_validate_internal(devices, 3u) == H2_PAL_OK);
   uint8_t bytes[256];
   size_t len = request_bytes(bytes, false, "modem.main", devices[0].hwd, NULL);

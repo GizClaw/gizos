@@ -34,6 +34,12 @@ static bool writable(gizclaw_rpc_v1_ClientHwd hwd) {
          hwd == gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_SPEAKER;
 }
 
+static bool supports_discovery(gizclaw_rpc_v1_ClientHwd hwd) {
+  return hwd == gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_DISPLAY ||
+         hwd == gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_LED ||
+         hwd == gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_SPEAKER;
+}
+
 int h2_gizclaw_mhs_validate_internal(const h2_gizclaw_mhs_device_t* devices,
                                      size_t count) {
   if ((count != 0u && devices == NULL) || count > SIZE_MAX / sizeof(*devices))
@@ -43,12 +49,44 @@ int h2_gizclaw_mhs_validate_internal(const h2_gizclaw_mhs_device_t* devices,
     if (!id_valid(device->id) || device->read == NULL ||
         device->hwd < gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_WIFI ||
         device->hwd > gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_NFC ||
-        (device->write != NULL && !writable(device->hwd)))
+        (device->write != NULL && !writable(device->hwd)) ||
+        (device->write_field_count != 0u &&
+         (!supports_discovery(device->hwd) || device->write == NULL ||
+          device->write_fields == NULL)))
       return H2_PAL_ERR_INVALID_ARG;
     for (size_t j = 0u; j < i; ++j)
       if (strcmp(device->id, devices[j].id) == 0) return H2_PAL_ERR_INVALID_ARG;
   }
   return H2_PAL_OK;
+}
+
+int h2_gizclaw_mhs_register_internal(gzc_client_t* client,
+                                     const h2_gizclaw_mhs_device_t* devices,
+                                     size_t count,
+                                     const h2_pal_mem_api_t* allocator) {
+  size_t capability_count = 0u;
+  for (size_t i = 0u; i < count; ++i)
+    if (supports_discovery(devices[i].hwd)) ++capability_count;
+  if (capability_count == 0u) return GZC_OK;
+  if (capability_count > SIZE_MAX / sizeof(gzc_mhs_capability_t))
+    return GZC_ERR_INVALID_ARGUMENT;
+  gzc_mhs_capability_t* capabilities =
+      h2_pal_mem_alloc(allocator, capability_count * sizeof(*capabilities));
+  if (capabilities == NULL) return GZC_ERR_NO_MEMORY;
+  size_t next = 0u;
+  for (size_t i = 0u; i < count; ++i) {
+    if (!supports_discovery(devices[i].hwd)) continue;
+    capabilities[next++] = (gzc_mhs_capability_t){
+        .id = devices[i].id,
+        .hwd = devices[i].hwd,
+        .write_fields = devices[i].write_fields,
+        .write_field_count = devices[i].write_field_count,
+    };
+  }
+  const int rc =
+      gzc_client_set_mhs_capabilities(client, capabilities, capability_count);
+  h2_pal_mem_free(allocator, capabilities);
+  return rc;
 }
 
 static h2_pal_result_t speaker_snapshot(h2_gizclaw_mhs_builtin_t* builtin,
@@ -244,17 +282,20 @@ static h2_pal_result_t battery_read(void* user, h2_gizclaw_mhs_read_t* out) {
 
 size_t h2_gizclaw_mhs_builtins_internal(h2_gizclaw_mhs_builtin_t* context,
                                         h2_gizclaw_mhs_device_t* devices) {
+  static const char* const speaker_fields[] = {"volume_percent"};
   size_t count = 0u;
   if (context->audio != NULL && context->audio->vtable != NULL &&
       context->audio->vtable->get_speaker_volume_percent != NULL) {
+    const bool can_write =
+        context->audio->vtable->set_speaker_volume_percent != NULL;
     devices[count++] = (h2_gizclaw_mhs_device_t){
         .id = "speaker.main",
         .hwd = gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_SPEAKER,
         .read = speaker_read,
-        .write = context->audio->vtable->set_speaker_volume_percent != NULL
-                     ? speaker_write
-                     : NULL,
-        .user = context};
+        .write = can_write ? speaker_write : NULL,
+        .user = context,
+        .write_fields = can_write ? speaker_fields : NULL,
+        .write_field_count = can_write ? 1u : 0u};
   }
   if (context->wifi != NULL && context->wifi->vtable != NULL &&
       context->wifi->vtable->get_status != NULL) {

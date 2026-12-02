@@ -2273,6 +2273,14 @@ int h2_gizclaw_client_init_with_lua_stream_internal(
     h2_pal_mem_free(config->allocator, client);
     return H2_PAL_ERR_INVALID_ARG;
   }
+  rc = h2_gizclaw_mhs_register_internal(client->gzc, config->mhs_devices,
+                                        config->mhs_device_count,
+                                        config->allocator);
+  if (rc != GZC_OK) {
+    gzc_client_destroy(client->gzc);
+    h2_pal_mem_free(config->allocator, client);
+    return h2_gizclaw_result_from_gzc(rc);
+  }
   rc = gzc_client_set_webrtc_media(client->gzc, &client->media);
   if (rc != GZC_OK) {
     gzc_client_destroy(client->gzc);

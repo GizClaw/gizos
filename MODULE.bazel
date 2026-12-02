@@ -80,9 +80,9 @@ http_archive = use_repo_rule(
 # the same canonical protocol, without copying root-only overrides.
 http_archive(
     name = "gizclaw_c_sdk",
-    sha256 = "d31c5615846a878d344a762af9450636af5ed0b37e2283d105d6c1520f1e5700",
-    strip_prefix = "gizclaw-c-sdk-0.35.15",
-    urls = ["https://static-volc.gizclaw.com/bazel/archives/gizclaw_c_sdk/gizclaw-c-sdk-0.35.15.tar.gz"],
+    sha256 = "7b5b0eec8a69eae8998a7c76bafe6264aaf5ec64f0bc19382849b53eb0da0350",
+    strip_prefix = "gizclaw-c-sdk-0.35.32",
+    urls = ["https://github.com/GizClaw/gizclaw/releases/download/v0.35.32/gizclaw-c-sdk-0.35.32.tar.gz"],
 )
 
 # The declaration emitter is a pinned host tool, independent of runtime code.
