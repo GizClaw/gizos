@@ -507,6 +507,12 @@ typedef struct h2_h202_mfg_startup_audio {
 h2_pal_result_t h2_h202_mfg_startup_audio_release(
     h2_h202_mfg_startup_audio_t* state);
 
+/** Play a startup clip using the profile's speaker settings. Retries pending
+ * audio cleanup before playback. Only the entry task uses this state. */
+h2_pal_result_t h2_h202_mfg_startup_audio_play(
+    h2_h202_mfg_startup_audio_t* state, h2_runtime_t* runtime,
+    const h2_h202_mfg_profile_t* profile, const h2_h202_mfg_adpcm_t* clip);
+
 /** Set the eyes and play a startup prompt on the entry task. Retries pending
  * audio cleanup before starting playback. Playback errors do not block UART. */
 h2_pal_result_t h2_h202_mfg_startup_feedback(

@@ -52,8 +52,9 @@ typedef struct h2_bk_sd_fs_config {
 int h2_bk_platform_sd_fs_init(const h2_bk_sd_fs_config_t* config,
                               h2_pal_fs_api_t* out_fs);
 int h2_bk_platform_sd_fs_mount(void* user, const char* path);
-/** One factory-only mount attempt. If an inserted card has no recognized
- * filesystem, format it once and retry. The caller serializes filesystem use.
+/** Check the factory card by mounting its volume without creating directories.
+ * On mount failure, try formatting the still-inserted card once and remount.
+ * The caller serializes filesystem use and releases the volume after the check.
  */
 int h2_bk_platform_sd_fs_factory_mount(const char* path);
 int h2_bk_platform_sd_fs_clear(void* user, const char* path);

@@ -44,6 +44,11 @@ static h2_pal_result_t test_sd_feedback(h2_h202_mfg_startup_audio_t*,
                                         h2_h202_mfg_color_t,
                                         h2_h202_mfg_prompt_t);
 #define h2_h202_mfg_startup_feedback test_sd_feedback
+static h2_pal_result_t test_tf_remove_prompt(h2_h202_mfg_startup_audio_t*,
+                                             h2_runtime_t*,
+                                             const h2_h202_mfg_profile_t*,
+                                             const h2_h202_mfg_adpcm_t*);
+#define h2_h202_mfg_startup_audio_play test_tf_remove_prompt
 static h2_pal_result_t test_read_sd_pass(const h2_pal_pref_api_t*,
                                          const h2_pal_mem_api_t*, bool*);
 static h2_pal_result_t test_record_sd_pass(const h2_pal_pref_api_t*,
@@ -56,16 +61,20 @@ static h2_pal_result_t test_record_sd_pass(const h2_pal_pref_api_t*,
 #undef h2_loader_init_image_only
 #undef h2_h202_mfg_read_sd_pass
 #undef h2_h202_mfg_record_sd_pass
+#undef h2_h202_mfg_startup_audio_play
 
 const h2_h202_mfg_profile_t h2_h202_mfg_profile = {0};
+const h2_h202_mfg_adpcm_t h2_h202_mfg_tf_remove_prompt = {0};
 static jmp_buf stopped;
 static struct {
   unsigned locked, locks, unlocks, uart, service, retries, validations;
   unsigned mounts, publish_stats, identities, storage_calls;
-  unsigned sd_insert, sd_passed, sd_failed, polls;
+  unsigned sd_insert, tf_remove, sd_passed, sd_failed, polls, insertions;
   unsigned sd_reads, sd_writes, sd_pref_retries, reboots, app_installs;
-  bool sd_present, sd_verified, stage_upgrade;
+  uint32_t now_ms;
+  bool sd_present, sd_verified, sd_changed, sd_removed, stage_upgrade;
   bool sd_already_passed, sd_write_pending, fail_sd_read, fail_sd_commit;
+  bool fail_tf_remove_prompt, timeout_first_sd_edge;
   bool active, fail_reset, fail_validation, fail_dl, fail_publish;
   bool initial_failure, app_allowed, sd_pref_access, writing_sd;
 } f;
@@ -348,7 +357,7 @@ static h2_pal_result_t test_read_sd_pass(const h2_pal_pref_api_t* pref_arg,
 static h2_pal_result_t test_record_sd_pass(const h2_pal_pref_api_t* pref_arg,
                                            const h2_pal_mem_api_t* mem_arg) {
   assert(f.uart == 1u && f.locked == 1u && f.sd_passed == 0u);
-  assert(f.sd_verified && !f.sd_present);
+  assert(f.sd_verified && f.sd_changed);
   assert(f.storage_calls > (unsigned)fail_storage_once);
   ++f.sd_writes;
   f.sd_pref_access = f.writing_sd = true;
@@ -392,6 +401,18 @@ int h2_bk7258_board_sd_check(void) {
   f.sd_verified = true;
   return H2_PAL_OK;
 }
+static h2_pal_result_t test_tf_remove_prompt(
+    h2_h202_mfg_startup_audio_t* state, h2_runtime_t* runtime_arg,
+    const h2_h202_mfg_profile_t* profile, const h2_h202_mfg_adpcm_t* clip) {
+  assert(state == &s_startup_audio && runtime_arg == &runtime &&
+         profile == &h2_h202_mfg_profile &&
+         clip == &h2_h202_mfg_tf_remove_prompt);
+  assert(f.uart == 1u && f.locked == 0u && f.sd_verified && f.sd_present);
+  assert(!f.sd_changed && f.tf_remove == 0u && f.sd_writes == 0u &&
+         f.sd_passed == 0u);
+  ++f.tf_remove;
+  return f.fail_tf_remove_prompt ? H2_PAL_ERR_IO : H2_PAL_OK;
+}
 static h2_pal_result_t test_sd_feedback(h2_h202_mfg_startup_audio_t* state,
                                         h2_runtime_t* runtime_arg,
                                         const h2_h202_mfg_profile_t* profile,
@@ -408,12 +429,13 @@ static h2_pal_result_t test_sd_feedback(h2_h202_mfg_startup_audio_t* state,
     assert(color == H2_H202_MFG_COLOR_YELLOW && !f.sd_present);
     ++f.sd_insert;
   } else if (prompt == H2_H202_MFG_PROMPT_SD_FAILED) {
-    assert(color == H2_H202_MFG_COLOR_RED && f.sd_present);
+    assert(color == H2_H202_MFG_COLOR_RED && (!f.sd_verified || !f.sd_changed));
     assert_stored_sd_pass(false);
     ++f.sd_failed;
   } else {
     assert(prompt == H2_H202_MFG_PROMPT_SD_PASSED &&
-           color == H2_H202_MFG_COLOR_GREEN && !f.sd_present);
+           color == H2_H202_MFG_COLOR_GREEN && f.sd_verified && f.sd_changed);
+    assert(f.sd_present == (f.tf_remove == 0u));
     assert_stored_sd_pass(true);
     ++f.sd_passed;
   }
@@ -574,18 +596,27 @@ int h2_h202_loader_uart_start(h2_runtime_t* r, h2_loader_command_t* command,
   ++f.uart;
   return H2_PAL_OK;
 }
+uint32_t rtos_get_time(void) { return f.now_ms; }
+
 void rtos_delay_milliseconds(uint32_t delay_ms) {
   assert(f.locked == 0u);
+  f.now_ms += delay_ms;
   if (delay_ms == H2_H202_MFG_SD_POLL_MS) {
     assert(f.mounts == 0u && f.publish_stats == 0u && f.service == 0u);
     assert_recovery_available(false);
     ++f.polls;
-    assert(f.polls < 10u);
-    if (f.sd_verified ||
-        (f.sd_failed != 0u && f.sd_insert == (unsigned)start_without_card))
+    assert(f.polls <= H2_H202_MFG_SD_EDGE_TIMEOUT_MS / delay_ms + 10u);
+    if (f.timeout_first_sd_edge && f.sd_failed == 0u) return;
+    if (f.sd_present && !f.sd_removed &&
+        (f.tf_remove != 0u || (f.storage_calls != 0u && !f.sd_verified))) {
       f.sd_present = false;
-    else if (f.sd_insert != 0u)
+      f.sd_removed = true;
+      f.sd_changed = true;
+    } else if (!f.sd_present && f.sd_insert > f.insertions) {
+      ++f.insertions;
       f.sd_present = true;
+      f.sd_changed = true;
+    }
     return;
   }
   if (delay_ms == H2_H202_MFG_RETRY_DELAY_MS) {
@@ -738,6 +769,7 @@ static void run_case(bool dl, bool publish, bool reset, bool validation,
   assert(f.storage_calls == 1u + (unsigned)fail_storage_once);
   assert(f.sd_insert ==
          (unsigned)start_without_card + (unsigned)fail_storage_once);
+  assert(f.tf_remove == (unsigned)(!start_without_card && !fail_storage_once));
   assert(f.sd_passed == 1u && f.sd_failed == (unsigned)fail_storage_once);
   assert(f.sd_reads == 1u + f.sd_pref_retries && f.sd_writes == 1u);
 }
@@ -746,8 +778,9 @@ static void test_sd_check_persistence(void) {
   prepare_case(true, false);
   f.sd_present = true;
   f.fail_sd_commit = true;
+  f.fail_tf_remove_prompt = true;
   boot();
-  assert(f.storage_calls == 1u && f.sd_passed == 1u);
+  assert(f.storage_calls == 1u && f.tf_remove == 1u && f.sd_passed == 1u);
   assert(f.sd_pref_retries == 1u && f.sd_writes == 2u);
 
   /* Reset volatile state and keep the same committed preference store. */
@@ -759,6 +792,7 @@ static void test_sd_check_persistence(void) {
   assert(f.sd_reads == 2u && f.sd_pref_retries == 1u);
   assert(f.storage_calls == 0u && f.polls == 0u && f.sd_writes == 0u);
   assert(f.sd_insert == 0u && f.sd_failed == 0u && f.sd_passed == 0u);
+  assert(f.tf_remove == 0u);
   assert(!f.sd_present && f.retries == 0u && f.mounts >= 2u);
   assert(f.publish_stats != 0u && f.reboots == 1u);
 
@@ -769,9 +803,22 @@ static void test_sd_check_persistence(void) {
   boot();
   assert(f.sd_reads == 1u && f.sd_writes == 0u);
   assert(f.storage_calls == 0u && f.polls == 0u && f.sd_passed == 0u);
+  assert(f.tf_remove == 0u);
   assert(!f.sd_present && f.retries == 0u && f.mounts >= 2u);
   assert(f.publish_stats != 0u && f.app_installs == 1u);
   assert(memcmp(partition_2, app_image, sizeof(app_image)) == 0);
+}
+
+static void test_sd_edge_timeout(bool card_present) {
+  prepare_case(true, false);
+  f.sd_present = card_present;
+  f.timeout_first_sd_edge = true;
+  boot();
+  assert(f.polls >= H2_H202_MFG_SD_EDGE_TIMEOUT_MS / H2_H202_MFG_SD_POLL_MS);
+  assert(f.sd_failed == 1u && f.storage_calls == 1u);
+  assert(f.sd_insert == (unsigned)!card_present);
+  assert(f.tf_remove == (unsigned)card_present);
+  assert(f.sd_writes == 1u && f.sd_passed == 1u);
 }
 
 int main(void) {
@@ -787,7 +834,12 @@ int main(void) {
   start_without_card = false;
   fail_storage_once = true;
   run_case(false, false, false, false, false);
+  start_without_card = true;
+  run_case(false, false, false, false, false);
+  start_without_card = false;
   fail_storage_once = false;
+  test_sd_edge_timeout(false);
+  test_sd_edge_timeout(true);
   test_sd_check_persistence();
   assert(h2_app_test_fs_deinit(&flash) == H2_PAL_OK);
   puts("H202 MFG launcher startup regression passed");

@@ -1158,24 +1158,15 @@ h2_pal_result_t h2_h202_mfg_startup_audio_release(
   return H2_PAL_OK;
 }
 
-h2_pal_result_t h2_h202_mfg_startup_feedback(h2_h202_mfg_startup_audio_t* state,
-                                             h2_runtime_t* runtime,
-                                             const h2_h202_mfg_profile_t* p,
-                                             h2_h202_mfg_color_t color,
-                                             h2_h202_mfg_prompt_t prompt) {
-  if (state == NULL || runtime == NULL || p == NULL ||
-      (unsigned)color >= H2_H202_MFG_COLOR_COUNT ||
-      (unsigned)prompt >= H2_H202_MFG_PROMPT_COUNT)
+h2_pal_result_t h2_h202_mfg_startup_audio_play(
+    h2_h202_mfg_startup_audio_t* state, h2_runtime_t* runtime,
+    const h2_h202_mfg_profile_t* p, const h2_h202_mfg_adpcm_t* clip) {
+  if (state == NULL || runtime == NULL || p == NULL || clip == NULL)
     return H2_PAL_ERR_INVALID_ARG;
-  h2_pal_led_color_t pixels[32];
-  unsigned count = p->eye_count < 32u ? p->eye_count : 32u;
-  for (unsigned i = 0; i < count; ++i) pixels[i] = p->colors[color];
-  int light = h2_pal_led_set_frame(runtime->led, p->eyes, pixels, count);
   const h2_pal_audio_api_t* audio = runtime->audio;
-  const h2_h202_mfg_adpcm_t* pcm = &p->prompts[prompt];
   int rc = h2_h202_mfg_startup_audio_release(state);
   if (rc != H2_PAL_OK) return (h2_pal_result_t)rc;
-  rc = pcm->data == NULL || pcm->size == NULL
+  rc = clip->data == NULL || clip->size == NULL
            ? H2_PAL_ERR_NOT_FOUND
            : h2_pal_audio_set_speaker_volume_percent(audio, p->volume_percent);
   if (rc == H2_PAL_OK) {
@@ -1194,10 +1185,28 @@ h2_pal_result_t h2_h202_mfg_startup_feedback(h2_h202_mfg_startup_audio_t* state,
   if (rc == H2_PAL_OK)
     rc = h2_pal_audio_create_track(audio, &config, &state->track);
   if (rc == H2_PAL_OK)
-    rc = h2_h202_mfg_play_adpcm8k(state->track, pcm->data, *pcm->size, NULL,
+    rc = h2_h202_mfg_play_adpcm8k(state->track, clip->data, *clip->size, NULL,
                                   NULL);
-  int cleanup = h2_h202_mfg_startup_audio_release(state);
+  const int cleanup = h2_h202_mfg_startup_audio_release(state);
   if (rc == H2_PAL_OK) rc = cleanup;
+  return (h2_pal_result_t)rc;
+}
+
+h2_pal_result_t h2_h202_mfg_startup_feedback(h2_h202_mfg_startup_audio_t* state,
+                                             h2_runtime_t* runtime,
+                                             const h2_h202_mfg_profile_t* p,
+                                             h2_h202_mfg_color_t color,
+                                             h2_h202_mfg_prompt_t prompt) {
+  if (state == NULL || runtime == NULL || p == NULL ||
+      (unsigned)color >= H2_H202_MFG_COLOR_COUNT ||
+      (unsigned)prompt >= H2_H202_MFG_PROMPT_COUNT)
+    return H2_PAL_ERR_INVALID_ARG;
+  h2_pal_led_color_t pixels[32];
+  unsigned count = p->eye_count < 32u ? p->eye_count : 32u;
+  for (unsigned i = 0; i < count; ++i) pixels[i] = p->colors[color];
+  int light = h2_pal_led_set_frame(runtime->led, p->eyes, pixels, count);
+  const int rc =
+      h2_h202_mfg_startup_audio_play(state, runtime, p, &p->prompts[prompt]);
   char line[80];
   (void)snprintf(line, sizeof(line),
                  "H202_MFG_STARTUP_FEEDBACK prompt=%d eyes=%d audio=%d",

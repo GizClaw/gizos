@@ -385,7 +385,7 @@ static int mount_sd(const char* path, bool factory) {
       os_printf("H2_BK_SD_MOUNT_RETRY attempt=%u fatfs=%d rc=%d\r\n",
                 attempt + 1u, (int)fr, map_fresult(fr));
     }
-    if (factory && fr == FR_NO_FILESYSTEM && s_config.card_present()) {
+    if (factory && fr != FR_OK && s_config.card_present()) {
       BYTE* work = os_malloc(FF_MAX_SS);
       if (work == NULL) {
         h2_bk_platform_sd_fs_release();
@@ -408,6 +408,7 @@ static int mount_sd(const char* path, bool factory) {
       h2_bk_platform_sd_fs_release();
       return H2_PAL_ERR_UNAVAILABLE;
     }
+    if (factory) return H2_PAL_OK;
     rc = ensure_dir(s_config.root);
     if (rc != H2_PAL_OK) {
       h2_bk_platform_sd_fs_release();

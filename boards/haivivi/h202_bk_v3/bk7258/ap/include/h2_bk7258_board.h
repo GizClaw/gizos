@@ -25,9 +25,8 @@ int h2_h202_board_stage_fs_init(h2_pal_fs_api_t* fs, const char* mount_path);
 int h2_h202_board_stage_fs_deinit(void);
 /** Read the card socket switch. Call after board initialization. */
 bool h2_bk7258_board_sd_present(void);
-/** Write, sync and read back a scratch file on the factory test card, then
- * remove it and release the card. May format an inserted card with no
- * recognized filesystem. The caller serializes filesystem use. */
+/** Mount and release the factory test card. May format the card if mounting
+ * fails while it is still inserted. The caller serializes filesystem use. */
 int h2_bk7258_board_sd_check(void);
 /** Release the SD volume after filesystem users have stopped. */
 int h2_bk7258_board_fs_deinit(void);

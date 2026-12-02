@@ -37,6 +37,7 @@ filegroup(
         "prompts/zh/sd_failed.pcm",
         "prompts/zh/sd_insert.pcm",
         "prompts/zh/sd_passed.pcm",
+        "prompts/zh/tf_remove.pcm",
         "prompts/zh/unsaved.pcm",
         "prompts/zh/waiting.pcm",
         "prompts/zh/wifi_failed.pcm",

@@ -14,8 +14,7 @@ int h2_h202_loader_uart_start(h2_runtime_t* runtime,
 int h2_bk_target_task_policy_install(void);
 void bk_init(void);
 void rtos_delay_milliseconds(uint32_t delay_ms);
-
-static inline uint32_t rtos_get_time(void) { return 0u; }
+uint32_t rtos_get_time(void);
 static inline int bk_wdt_feed(void) { return 0; }
 
 typedef int flash_protect_type_t;

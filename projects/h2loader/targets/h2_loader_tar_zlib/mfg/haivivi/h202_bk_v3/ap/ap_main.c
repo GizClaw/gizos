@@ -32,11 +32,13 @@
 #define H2_H202_MFG_STAGE_PREV_PATH "/dl/update.tar.zlib.prev"
 #define H2_H202_MFG_RETRY_DELAY_MS 10000u
 #define H2_H202_MFG_SD_POLL_MS 250u
+#define H2_H202_MFG_SD_EDGE_TIMEOUT_MS 60000u
 #define H2_H202_MFG_FLASH_SECTOR_SIZE 4096u
 #define H2_H202_MFG_COREDUMP_ADDR H2_H202_COREDUMP_ADDR
 #define H2_H202_MFG_COREDUMP_SIZE H2_H202_COREDUMP_SIZE
 
 extern const h2_h202_mfg_profile_t h2_h202_mfg_profile;
+extern const h2_h202_mfg_adpcm_t h2_h202_mfg_tf_remove_prompt;
 
 static h2_runtime_t* s_runtime;
 static h2_device_boot_policy_t s_boot;
@@ -322,57 +324,74 @@ static bool wait_for_sd_result(bool record_pass) {
   }
 }
 
-/* Factory qualification may format the test card. Wait for a definitive
- * lookup before touching the slot. */
+static bool wait_for_sd_edge(bool present) {
+  const uint32_t started = rtos_get_time();
+  bool changed = false;
+  do {
+    rtos_delay_milliseconds(H2_H202_MFG_SD_POLL_MS);
+    const bool sample_changed = h2_bk7258_board_sd_present() != present;
+    if (sample_changed && changed) return true;
+    changed = sample_changed;
+  } while ((uint32_t)(rtos_get_time() - started) <
+           H2_H202_MFG_SD_EDGE_TIMEOUT_MS);
+  return false;
+}
+
+static void report_sd_failure(int rc) {
+  int lock = h2_pal_mutex_lock(s_runtime->sync, s_operation);
+  if (lock != H2_PAL_OK) fail("sd_lock", lock);
+  (void)h2_loader_set_last_result(&s_loader, rc);
+  lock = h2_pal_mutex_unlock(s_runtime->sync, s_operation);
+  if (lock != H2_PAL_OK) fail("sd_unlock", lock);
+  (void)h2_h202_mfg_startup_feedback(
+      &s_startup_audio, s_runtime, &h2_h202_mfg_profile, H2_H202_MFG_COLOR_RED,
+      H2_H202_MFG_PROMPT_SD_FAILED);
+}
+
 static void run_sd_check(void) {
+  /* A stored pass bypasses the factory mount, which may format a test card. */
   if (wait_for_sd_result(false)) return;
   const h2_h202_mfg_profile_t* profile = &h2_h202_mfg_profile;
-  bool waiting_for_card = false;
-  bool wait_for_removal = false;
+  bool present = h2_bk7258_board_sd_present();
+  bool mounted = false;
+  bool saw_edge = false;
   for (;;) {
-    if (!h2_bk7258_board_sd_present()) {
-      wait_for_removal = false;
-      if (!waiting_for_card) {
-        printf("H202_MFG_SD waiting_for_card\r\n");
-        (void)h2_h202_mfg_startup_feedback(&s_startup_audio, s_runtime, profile,
-                                           H2_H202_MFG_COLOR_YELLOW,
-                                           H2_H202_MFG_PROMPT_SD_INSERT);
-        waiting_for_card = true;
-      }
-      rtos_delay_milliseconds(H2_H202_MFG_SD_POLL_MS);
-      continue;
+    if (present && !mounted) {
+      int rc = h2_pal_mutex_lock(s_runtime->sync, s_operation);
+      if (rc != H2_PAL_OK) fail("sd_lock", rc);
+      rc = h2_bk7258_board_sd_check();
+      const int unlock = h2_pal_mutex_unlock(s_runtime->sync, s_operation);
+      if (unlock != H2_PAL_OK) fail("sd_unlock", unlock);
+      printf("H202_MFG_SD stage=2 rc=%d\r\n", rc);
+      mounted = rc == H2_PAL_OK;
+      if (!mounted) report_sd_failure(rc);
     }
-    if (wait_for_removal) {
-      rtos_delay_milliseconds(H2_H202_MFG_SD_POLL_MS);
-      continue;
-    }
-    rtos_delay_milliseconds(H2_H202_MFG_SD_POLL_MS);
-    if (!h2_bk7258_board_sd_present()) continue;
-    waiting_for_card = false;
-    int rc = h2_pal_mutex_lock(s_runtime->sync, s_operation);
-    if (rc != H2_PAL_OK) fail("sd_lock", rc);
-    rc = h2_bk7258_board_sd_check();
-    if (rc != H2_PAL_OK) (void)h2_loader_set_last_result(&s_loader, rc);
-    const int unlock = h2_pal_mutex_unlock(s_runtime->sync, s_operation);
-    if (unlock != H2_PAL_OK) fail("sd_unlock", unlock);
-    printf("H202_MFG_SD stage=2 rc=%d\r\n", rc);
-    if (rc == H2_PAL_OK) {
+    if (mounted && saw_edge) break;
+
+    if (!present) {
+      printf("H202_MFG_SD waiting_for_card\r\n");
+      (void)h2_h202_mfg_startup_feedback(&s_startup_audio, s_runtime, profile,
+                                         H2_H202_MFG_COLOR_YELLOW,
+                                         H2_H202_MFG_PROMPT_SD_INSERT);
+    } else if (mounted) {
       printf("H202_MFG_SD remove_test_card\r\n");
-      while (h2_bk7258_board_sd_present())
-        rtos_delay_milliseconds(H2_H202_MFG_SD_POLL_MS);
-      (void)wait_for_sd_result(true);
-      (void)h2_h202_mfg_startup_feedback(&s_startup_audio, s_runtime, profile,
-                                         H2_H202_MFG_COLOR_GREEN,
-                                         H2_H202_MFG_PROMPT_SD_PASSED);
-      return;
+      const int prompt_rc = h2_h202_mfg_startup_audio_play(
+          &s_startup_audio, s_runtime, profile, &h2_h202_mfg_tf_remove_prompt);
+      if (prompt_rc != H2_PAL_OK)
+        printf("H202_MFG_SD remove_prompt rc=%d\r\n", prompt_rc);
     }
-    if (rc != H2_PAL_ERR_UNAVAILABLE) {
-      (void)h2_h202_mfg_startup_feedback(&s_startup_audio, s_runtime, profile,
-                                         H2_H202_MFG_COLOR_RED,
-                                         H2_H202_MFG_PROMPT_SD_FAILED);
-      wait_for_removal = true;
+    while (!wait_for_sd_edge(present)) {
+      printf("H202_MFG_SD edge_timeout present=%d mounted=%d\r\n", (int)present,
+             (int)mounted);
+      report_sd_failure(H2_PAL_ERR_TIMEOUT);
     }
+    saw_edge = true;
+    present = !present;
   }
+  (void)wait_for_sd_result(true);
+  (void)h2_h202_mfg_startup_feedback(&s_startup_audio, s_runtime, profile,
+                                     H2_H202_MFG_COLOR_GREEN,
+                                     H2_H202_MFG_PROMPT_SD_PASSED);
 }
 
 /* Retries mount and publish recovery like the Loader; returns once Core

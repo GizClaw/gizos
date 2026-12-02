@@ -35,7 +35,11 @@ H2_H202_PROMPT(battery_failed)
 H2_H202_PROMPT(sd_insert)
 H2_H202_PROMPT(sd_passed)
 H2_H202_PROMPT(sd_failed)
+H2_H202_PROMPT(tf_remove)
 #undef H2_H202_PROMPT
+
+const h2_h202_mfg_adpcm_t h2_h202_mfg_tf_remove_prompt = {
+    h2_h202_prompt_tf_remove, &h2_h202_prompt_tf_remove_size};
 
 #define PROMPT(id, name) \
   [H2_H202_MFG_PROMPT_## \
