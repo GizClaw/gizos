@@ -19,15 +19,15 @@ const char* h2_bk7258_board_ble_local_name(void);
 /** Publish the SD filesystem before startup. Mounting is explicit via prepare.
  */
 int h2_bk7258_board_fs_init(h2_pal_fs_api_t* fs);
-/** Bind the board's Stage partition to the requested mount. Other paths use
- * the TF card. The mount string is borrowed and the caller serializes access.
- */
+/** Bind the board's Stage partition to the requested mount. The mount string
+ * is borrowed and the caller serializes access. */
 int h2_h202_board_stage_fs_init(h2_pal_fs_api_t* fs, const char* mount_path);
 int h2_h202_board_stage_fs_deinit(void);
 /** Read the card socket switch. Call after board initialization. */
 bool h2_bk7258_board_sd_present(void);
-/** Qualify the inserted SD card before starting MFG. May format an inserted
- * card with no recognized filesystem. The caller serializes filesystem use. */
+/** Write, sync and read back a scratch file on the factory test card, then
+ * remove it and release the card. May format an inserted card with no
+ * recognized filesystem. The caller serializes filesystem use. */
 int h2_bk7258_board_sd_check(void);
 /** Release the SD volume after filesystem users have stopped. */
 int h2_bk7258_board_fs_deinit(void);

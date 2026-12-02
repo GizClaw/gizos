@@ -10,12 +10,18 @@ static h2_pal_fs_api_t s_fs;
 
 static bool s_has_stage;
 
-static int runtime_config(h2_runtime_config_t* config, const char* stage_path) {
+static int runtime_config(h2_runtime_config_t* config, const char* stage_path,
+                          bool use_tf) {
   if (config == NULL) return H2_PAL_ERR_INVALID_ARG;
   int rc = h2_bk7258_board_init();
   if (rc != 0) return rc;
-  rc = stage_path != NULL ? h2_h202_board_stage_fs_init(&s_fs, stage_path)
-                          : h2_bk7258_board_fs_init(&s_fs);
+  if (stage_path == NULL) {
+    rc = h2_bk7258_board_fs_init(&s_fs);
+  } else if (use_tf) {
+    rc = h2_h202_board_stage_fs_init_with_tf(&s_fs, stage_path);
+  } else {
+    rc = h2_h202_board_stage_fs_init(&s_fs, stage_path);
+  }
   if (rc != 0) return rc;
   s_has_stage = stage_path != NULL;
   rc = h2_bk_platform_netif_monitor_init();
@@ -83,16 +89,16 @@ int h2_bk7258_board_runtime_config(h2_runtime_config_t* config) {
   /* The BSP default follows the physical board layout. Consumers of either
    * executable view of the new layout get the same /dl for App confirmation. */
 #ifdef BK_PARTITION_H2_STAGE
-  return runtime_config(config, H2_BK7258_DL_MOUNT_PATH);
+  return runtime_config(config, H2_BK7258_DL_MOUNT_PATH, true);
 #else
-  return runtime_config(config, NULL);
+  return runtime_config(config, NULL, true);
 #endif
 }
 
 int h2_h202_board_runtime_config_with_stage(h2_runtime_config_t* config,
                                             const char* mount_path) {
   if (mount_path == NULL) return H2_PAL_ERR_INVALID_ARG;
-  return runtime_config(config, mount_path);
+  return runtime_config(config, mount_path, false);
 }
 
 int h2_bk7258_board_runtime_deinit(void) {

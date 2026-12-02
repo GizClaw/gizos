@@ -2,9 +2,12 @@
  * retry loop. Only native platform setup and the MFG worker service are faked.
  */
 #include "h2_h202_mfg.h"
+#include "h2_app_test_fs.h"
 #include "h2_device_boot_policy.h"
+#include "h2_h2loader_host_package.h"
 #include "h2_loader_command.h"
 #include "h2_loader_metadata.h"
+#include "h2_loader_sha256.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -33,7 +36,7 @@ static h2_pal_result_t test_uid(const h2_pal_device_identity_api_t*,
 #define h2_device_boot_policy_init test_boot_init
 #define h2_loader_pal_device_uid test_uid
 #define h2_pal_firmware_info_get_current test_firmware
-#define h2_loader_init test_loader_init
+#define h2_loader_init_image_only test_loader_init
 #define h2_h202_mfg_service_start test_service_start
 static h2_pal_result_t test_sd_feedback(h2_h202_mfg_startup_audio_t*,
                                         h2_runtime_t*,
@@ -50,7 +53,7 @@ static h2_pal_result_t test_record_sd_pass(const h2_pal_pref_api_t*,
 #define main native_launcher_main
 #include "../ap_main.c"
 #undef main
-#undef h2_loader_init
+#undef h2_loader_init_image_only
 #undef h2_h202_mfg_read_sd_pass
 #undef h2_h202_mfg_record_sd_pass
 
@@ -58,15 +61,23 @@ const h2_h202_mfg_profile_t h2_h202_mfg_profile = {0};
 static jmp_buf stopped;
 static struct {
   unsigned locked, locks, unlocks, uart, service, retries, validations;
-  unsigned mounts, data_mounts, publish_stats, identities, storage_calls;
+  unsigned mounts, publish_stats, identities, storage_calls;
   unsigned sd_insert, sd_passed, sd_failed, polls;
-  unsigned sd_reads, sd_writes, sd_pref_retries, missing_tf_data;
-  bool sd_present;
+  unsigned sd_reads, sd_writes, sd_pref_retries, reboots, app_installs;
+  bool sd_present, sd_verified, stage_upgrade;
   bool sd_already_passed, sd_write_pending, fail_sd_read, fail_sd_commit;
-  bool active, fail_reset, fail_validation, fail_dl, fail_data, fail_publish;
+  bool active, fail_reset, fail_validation, fail_dl, fail_publish;
   bool initial_failure, app_allowed, sd_pref_access, writing_sd;
 } f;
 static bool fail_storage_once, start_without_card;
+static h2_app_test_fs_t flash;
+static h2_pal_fs_api_t fs;
+static h2_pal_fs_vtable_t fs_vtable;
+static uint32_t next_partition;
+static const uint8_t app_image[] = "H202 test App image";
+static uint8_t partition_2[sizeof(app_image)];
+static size_t image_written, payload_size, payload_read;
+static uint8_t payload[16384];
 
 typedef struct entry {
   char key[40];
@@ -218,40 +229,109 @@ static const h2_pal_sync_vtable_t sync_vtable = {.create_mutex = create_mutex,
                                                  .unlock_mutex = unlock_mutex};
 static const h2_pal_sync_api_t sync = {.vtable = &sync_vtable};
 
-static int mkdir_fs(void* user, const char* path) {
+static int prepare_flash(void* user, const char* path) {
   (void)user;
   assert(f.locked == 1u && f.validations >= 2u && f.uart == 1u);
+  assert(strcmp(path, "/dl") == 0);
   ++f.mounts;
-  if (strcmp(path, "/data") == 0) ++f.data_mounts;
-  if (!f.sd_present && strcmp(path, "/data") == 0) {
-    ++f.missing_tf_data;
-    return H2_PAL_ERR_UNAVAILABLE;
-  }
-  if ((f.fail_dl && strcmp(path, "/dl") == 0) ||
-      (f.fail_data && strcmp(path, "/data") == 0))
-    return H2_PAL_ERR_IO;
-  return H2_PAL_OK;
+  return f.fail_dl ? H2_PAL_ERR_IO : H2_PAL_OK;
 }
 static int stat_fs(void* user, const char* path, h2_pal_fs_stat_t* out) {
-  (void)user;
-  (void)path;
-  (void)out;
   assert(f.locked == 1u && f.validations >= 2u);
+  assert(strncmp(path, "/dl/", 4u) == 0);
   ++f.publish_stats;
-  return f.fail_publish ? H2_PAL_ERR_IO : H2_PAL_ERR_NOT_FOUND;
+  return f.fail_publish ? H2_PAL_ERR_IO
+                        : flash.api.vtable->stat(user, path, out);
 }
-static const h2_pal_fs_vtable_t fs_vtable = {.prepare = mkdir_fs,
-                                             .stat = stat_fs};
-static const h2_pal_fs_api_t fs = {.vtable = &fs_vtable};
+static int open_flash(void* user, const char* path, h2_pal_fs_open_mode_t mode,
+                      h2_pal_fs_file_t** file) {
+  assert(strncmp(path, "/dl/", 4u) == 0);
+  return flash.api.vtable->open(user, path, mode, file);
+}
 static int running_partition(void* user, h2_pal_power_boot_partition_t* out) {
   (void)user;
   *out = (h2_pal_power_boot_partition_t){.id = 1u};
   return H2_PAL_OK;
 }
-static const h2_pal_power_vtable_t power_vtable = {.get_running_boot_partition =
-                                                       running_partition};
+static int get_next(void* user, h2_pal_power_boot_partition_t* out) {
+  (void)user;
+  *out = (h2_pal_power_boot_partition_t){.id = next_partition};
+  return H2_PAL_OK;
+}
+static int select_next(void* user, uint32_t id) {
+  (void)user;
+  next_partition = id;
+  return H2_PAL_OK;
+}
+static int reboot(void* user, uint32_t reason) {
+  (void)user;
+  (void)reason;
+  ++f.reboots;
+  return H2_PAL_OK;
+}
+static int confirm(void* user, const h2_pal_power_native_evidence_t* evidence,
+                   h2_pal_power_image_confirmation_t* out) {
+  (void)user;
+  assert(evidence == NULL);
+  *out = (h2_pal_power_image_confirmation_t){0};
+  return H2_PAL_OK;
+}
+static const h2_pal_power_vtable_t power_vtable = {
+    .get_running_boot_partition = running_partition,
+    .get_next_boot_partition = get_next,
+    .set_next_boot_partition = select_next,
+    .reboot = reboot,
+    .confirm_running_image = confirm};
 static const h2_pal_power_api_t power = {.vtable = &power_vtable};
 static h2_runtime_t runtime;
+
+static int image_capacity(void* user, uint32_t id, uint64_t* out) {
+  (void)user;
+  assert(id == 2u);
+  *out = 4096u;
+  return H2_PAL_OK;
+}
+static int image_read(void* user, uint32_t id, uint64_t offset, void* out,
+                      size_t len) {
+  (void)user;
+  assert(id == 2u && offset <= sizeof(partition_2) &&
+         len <= sizeof(partition_2) - offset);
+  memcpy(out, partition_2 + offset, len);
+  return H2_PAL_OK;
+}
+static int image_begin(void* user, uint32_t id,
+                       const h2_loader_image_identity_t* identity) {
+  (void)user;
+  assert(id == 2u && identity->image_size == sizeof(app_image));
+  image_written = 0u;
+  return H2_PAL_OK;
+}
+static int image_write(void* user, const void* data, size_t len) {
+  (void)user;
+  assert(len <= sizeof(partition_2) - image_written);
+  memcpy(partition_2 + image_written, data, len);
+  image_written += len;
+  return H2_PAL_OK;
+}
+static int image_finish(void* user,
+                        const h2_loader_image_identity_t* identity) {
+  (void)user;
+  assert(image_written == identity->image_size);
+  ++f.app_installs;
+  return H2_PAL_OK;
+}
+static void image_abort(void* user) {
+  (void)user;
+  abort();
+}
+static const h2_loader_image_reader_vtable_t image_reader = {
+    .get_capacity = image_capacity, .read = image_read};
+static const h2_loader_image_writer_vtable_t image_writer = {
+    .get_capacity = image_capacity,
+    .begin = image_begin,
+    .write = image_write,
+    .finish = image_finish,
+    .abort = image_abort};
 
 static h2_pal_result_t test_read_sd_pass(const h2_pal_pref_api_t* pref_arg,
                                          const h2_pal_mem_api_t* mem_arg,
@@ -268,6 +348,7 @@ static h2_pal_result_t test_read_sd_pass(const h2_pal_pref_api_t* pref_arg,
 static h2_pal_result_t test_record_sd_pass(const h2_pal_pref_api_t* pref_arg,
                                            const h2_pal_mem_api_t* mem_arg) {
   assert(f.uart == 1u && f.locked == 1u && f.sd_passed == 0u);
+  assert(f.sd_verified && !f.sd_present);
   assert(f.storage_calls > (unsigned)fail_storage_once);
   ++f.sd_writes;
   f.sd_pref_access = f.writing_sd = true;
@@ -307,7 +388,9 @@ bool h2_bk7258_board_sd_present(void) { return f.sd_present; }
 int h2_bk7258_board_sd_check(void) {
   assert(f.uart == 1u && f.locked == 1u && f.sd_present);
   ++f.storage_calls;
-  return fail_storage_once && f.storage_calls == 1u ? H2_PAL_ERR_IO : H2_PAL_OK;
+  if (fail_storage_once && f.storage_calls == 1u) return H2_PAL_ERR_IO;
+  f.sd_verified = true;
+  return H2_PAL_OK;
 }
 static h2_pal_result_t test_sd_feedback(h2_h202_mfg_startup_audio_t* state,
                                         h2_runtime_t* runtime_arg,
@@ -330,7 +413,7 @@ static h2_pal_result_t test_sd_feedback(h2_h202_mfg_startup_audio_t* state,
     ++f.sd_failed;
   } else {
     assert(prompt == H2_H202_MFG_PROMPT_SD_PASSED &&
-           color == H2_H202_MFG_COLOR_GREEN && f.sd_present);
+           color == H2_H202_MFG_COLOR_GREEN && !f.sd_present);
     assert_stored_sd_pass(true);
     ++f.sd_passed;
   }
@@ -345,7 +428,10 @@ static h2_pal_result_t test_uid(const h2_pal_device_identity_api_t* api,
 static int test_boot_init(h2_device_boot_policy_t* state,
                           const h2_device_boot_policy_config_t* config) {
   assert(f.locked == 1u && f.uart == 0u && state == &s_boot);
+  state->config = *config;
   state->power = *config->power;
+  state->pal.image_reader.vtable = &image_reader;
+  state->pal.image_writer.vtable = &image_writer;
   return H2_PAL_OK;
 }
 static int test_runtime_init(const h2_runtime_config_t* config,
@@ -378,9 +464,11 @@ static int test_identity(h2_device_boot_policy_t* boot,
 }
 static int test_loader_init(h2_loader_t* loader,
                             const h2_loader_config_t* config) {
-  int rc = h2_loader_init(loader, config);
+  assert(config->package.clear_data == NULL);
+  int rc = h2_loader_init_image_only(loader, config);
   assert(rc == H2_PAL_OK);
   assert(loader->status.partition_2.valid);
+  assert(loader->package.config.data_root == NULL);
   return rc;
 }
 
@@ -404,11 +492,13 @@ static int command_write(void* user, const void* data, size_t len,
 static int command_read(void* user, void* data, size_t len, size_t* read,
                         uint32_t timeout_ms) {
   (void)user;
-  (void)data;
-  (void)len;
   (void)timeout_ms;
-  *read = 0u;
-  return H2_PAL_ERR_TIMEOUT;
+  const size_t remaining = payload_size - payload_read;
+  *read = len < remaining ? len : remaining;
+  if (*read == 0u) return H2_PAL_ERR_TIMEOUT;
+  memcpy(data, payload + payload_read, *read);
+  payload_read += *read;
+  return H2_PAL_OK;
 }
 static int command_flush(void* user) {
   (void)user;
@@ -421,6 +511,54 @@ static void assert_reboot_app_rejected(void) {
   assert(h2_loader_command_execute(&s_command, 3u, argv) ==
          H2_PAL_ERR_INVALID_STATE);
 }
+
+static int read_fixture(void* user, uint64_t offset, uint8_t* dst, size_t len,
+                        size_t* read) {
+  (void)user;
+  assert(offset <= sizeof(app_image));
+  const size_t remaining = sizeof(app_image) - (size_t)offset;
+  *read = len < remaining ? len : remaining;
+  memcpy(dst, app_image + offset, *read);
+  return H2_PAL_OK;
+}
+
+static int write_package(void* user, const uint8_t* data, size_t len) {
+  (void)user;
+  assert(len <= sizeof(payload) - payload_size);
+  memcpy(payload + payload_size, data, len);
+  payload_size += len;
+  return H2_PAL_OK;
+}
+
+static void stage_and_reboot(void) {
+  const h2_h2loader_host_package_writer_config_t config = {
+      .allocator = &mem,
+      .role = "app",
+      .board = H2_H202_BOARD_NAME,
+      .target = "bk7258",
+      .version = "2.0.0",
+      .app = {.name = "app/bk/app_ab_crc.rbl",
+              .size = sizeof(app_image),
+              .read = read_fixture},
+      .write = write_package};
+  h2_h2loader_host_package_writer_result_t result;
+  assert(h2_h2loader_host_package_write(&config, &result) == H2_PAL_OK);
+  char length[20], hex[65];
+  uint8_t digest[32];
+  h2_loader_sha256_t hash;
+  h2_loader_sha256_init(&hash);
+  h2_loader_sha256_update(&hash, payload, payload_size);
+  h2_loader_sha256_finish(&hash, digest);
+  h2_loader_sha256_hex(digest, hex);
+  snprintf(length, sizeof(length), "%zu", payload_size);
+  const char* const stage[] = {"h2loader", "stage", length, hex};
+  const char* const upgrade[] = {"h2loader", "reboot", "upgrade"};
+  assert(h2_loader_command_execute(&s_command, 4u, stage) == H2_PAL_OK);
+  assert(payload_read == payload_size && s_loader.status.stage.valid);
+  assert(h2_loader_command_execute(&s_command, 3u, upgrade) == H2_PAL_OK);
+  assert(f.reboots == 1u && next_partition == 1u && f.app_installs == 0u);
+}
+
 int h2_h202_loader_uart_start(h2_runtime_t* r, h2_loader_command_t* command,
                               const h2_loader_command_config_t* config) {
   assert(r == &runtime && config->loader == &s_loader);
@@ -443,7 +581,8 @@ void rtos_delay_milliseconds(uint32_t delay_ms) {
     assert_recovery_available(false);
     ++f.polls;
     assert(f.polls < 10u);
-    if (f.sd_failed != 0u && f.sd_insert == (unsigned)start_without_card)
+    if (f.sd_verified ||
+        (f.sd_failed != 0u && f.sd_insert == (unsigned)start_without_card))
       f.sd_present = false;
     else if (f.sd_insert != 0u)
       f.sd_present = true;
@@ -469,17 +608,10 @@ void rtos_delay_milliseconds(uint32_t delay_ms) {
     assert_recovery_available(f.app_allowed);
     if (!f.app_allowed) assert_reboot_app_rejected();
     assert(!s_loader.force_command_mode);
-    if (f.fail_dl || f.fail_data) assert(f.publish_stats == 0u);
+    if (f.fail_dl) assert(f.publish_stats == 0u);
     if (f.fail_publish) assert(f.publish_stats != 0u);
-    if (!f.sd_present) {
-      assert(f.missing_tf_data == 1u && f.mounts == 2u &&
-             f.publish_stats == 0u);
-      assert(s_loader.status.last_result == H2_PAL_ERR_UNAVAILABLE);
-      f.sd_present = true;
-    }
     ++f.retries;
-    f.fail_reset = f.fail_validation = f.fail_dl = f.fail_data =
-        f.fail_publish = false;
+    f.fail_reset = f.fail_validation = f.fail_dl = f.fail_publish = false;
     return;
   }
   assert(delay_ms == 1000u && f.service == 1u);
@@ -515,12 +647,23 @@ static h2_pal_result_t test_service_start(
   assert_recovery_available(true);
   assert(h2_pal_mutex_unlock(config->operation_sync, config->operation_mutex) ==
          H2_PAL_OK);
+  if (f.stage_upgrade) stage_and_reboot();
   return H2_PAL_OK;
 }
 
 static void prepare_case(bool current_revision, bool prior_progress) {
   memset(&f, 0, sizeof(f));
   memset(store, 0, sizeof(store));
+  memset(partition_2, 0, sizeof(partition_2));
+  next_partition = 1u;
+  payload_size = payload_read = 0u;
+  assert(h2_app_test_fs_deinit(&flash) == H2_PAL_OK);
+  assert(h2_app_test_fs_init(&flash, &mem) == H2_PAL_OK);
+  fs_vtable = *flash.api.vtable;
+  fs_vtable.prepare = prepare_flash;
+  fs_vtable.stat = stat_fs;
+  fs_vtable.open = open_flash;
+  fs = (h2_pal_fs_api_t){.user = flash.api.user, .vtable = &fs_vtable};
   ns = (h2_pal_pref_namespace_t){.close = close_ns,
                                  .commit = commit_pref,
                                  .get_blob = get_blob,
@@ -579,11 +722,10 @@ static void boot(void) {
   h2_loader_deinit(&s_loader);
 }
 
-static void run_case(bool dl, bool data, bool publish, bool reset,
-                     bool validation, bool current_revision) {
+static void run_case(bool dl, bool publish, bool reset, bool validation,
+                     bool current_revision) {
   prepare_case(current_revision, true);
   f.fail_dl = dl;
-  f.fail_data = data;
   f.fail_publish = publish;
   f.fail_reset = reset;
   f.fail_validation = validation;
@@ -591,7 +733,7 @@ static void run_case(bool dl, bool data, bool publish, bool reset,
   f.app_allowed = current_revision;
   f.sd_present = !start_without_card;
   boot();
-  assert(f.retries == (unsigned)(dl || data || publish));
+  assert(f.retries == (unsigned)(dl || publish));
   assert(f.sd_pref_retries == (unsigned)(reset || validation));
   assert(f.storage_calls == 1u + (unsigned)fail_storage_once);
   assert(f.sd_insert ==
@@ -612,39 +754,42 @@ static void test_sd_check_persistence(void) {
   memset(&f, 0, sizeof(f));
   f.sd_already_passed = true;
   f.fail_sd_read = true;
+  f.stage_upgrade = true;
   boot();
   assert(f.sd_reads == 2u && f.sd_pref_retries == 1u);
   assert(f.storage_calls == 0u && f.polls == 0u && f.sd_writes == 0u);
   assert(f.sd_insert == 0u && f.sd_failed == 0u && f.sd_passed == 0u);
-  assert(f.missing_tf_data == 1u && f.retries == 1u && f.mounts >= 3u);
-  assert(f.data_mounts != 0u && f.publish_stats != 0u);
+  assert(!f.sd_present && f.retries == 0u && f.mounts >= 2u);
+  assert(f.publish_stats != 0u && f.reboots == 1u);
 
+  /* Power-cycle with the Stage and preference store retained and no host
+   * payload or TF card. The real Core must now write and verify P2. */
   memset(&f, 0, sizeof(f));
   f.sd_already_passed = true;
-  f.sd_present = true;
   boot();
   assert(f.sd_reads == 1u && f.sd_writes == 0u);
   assert(f.storage_calls == 0u && f.polls == 0u && f.sd_passed == 0u);
-  assert(f.retries == 0u && f.mounts >= 2u && f.data_mounts != 0u);
-  assert(f.publish_stats != 0u);
+  assert(!f.sd_present && f.retries == 0u && f.mounts >= 2u);
+  assert(f.publish_stats != 0u && f.app_installs == 1u);
+  assert(memcmp(partition_2, app_image, sizeof(app_image)) == 0);
 }
 
 int main(void) {
-  run_case(true, false, false, false, false, false);
-  run_case(false, true, false, false, false, false);
-  run_case(false, false, true, false, false, false);
-  run_case(true, false, false, true, false, false);
-  run_case(false, false, true, true, false, false);
-  run_case(false, false, false, true, false, false);
-  run_case(false, false, false, false, true, false);
-  run_case(false, false, false, false, false, true);
+  run_case(true, false, false, false, false);
+  run_case(false, true, false, false, false);
+  run_case(true, false, true, false, false);
+  run_case(false, true, true, false, false);
+  run_case(false, false, true, false, false);
+  run_case(false, false, false, true, false);
+  run_case(false, false, false, false, true);
   start_without_card = true;
-  run_case(false, false, false, false, false, true);
+  run_case(false, false, false, false, true);
   start_without_card = false;
   fail_storage_once = true;
-  run_case(false, false, false, false, false, false);
+  run_case(false, false, false, false, false);
   fail_storage_once = false;
   test_sd_check_persistence();
+  assert(h2_app_test_fs_deinit(&flash) == H2_PAL_OK);
   puts("H202 MFG launcher startup regression passed");
   return 0;
 }

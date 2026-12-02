@@ -78,11 +78,6 @@ static int mount_file_point(void* user, const char* path) {
   return h2_pal_fs_prepare(s_runtime->fs, path);
 }
 
-static int clear_data(void* user, const char* path) {
-  (void)user;
-  return h2_pal_fs_clear(s_runtime->fs, path);
-}
-
 static int digest_start(void* user) {
   (void)user;
   mbedtls_sha256_init(&s_sha);
@@ -220,9 +215,7 @@ static void start_loader(char device_uid[13]) {
                              .update = digest_update,
                              .finish = digest_finish,
                              .abort = digest_abort},
-                  .app_entry_path = "app/bk/app_ab_crc.rbl",
-
-                  .clear_data = clear_data},
+                  .app_entry_path = "app/bk/app_ab_crc.rbl"},
       .pref = s_runtime->pref,
       .power = h2_bk_platform_power_api(),
       .board = H2_H202_BOARD_NAME,
@@ -295,7 +288,7 @@ static void start_loader(char device_uid[13]) {
         firmware.version, &config.active_identity);
   }
   if (rc != H2_PAL_OK) fail("active_identity", rc);
-  rc = h2_loader_init(&s_loader, &config);
+  rc = h2_loader_init_image_only(&s_loader, &config);
   if (rc != H2_PAL_OK) fail("loader_init", rc);
   /* Validation closes REBOOT_APP on failure. Keep UART recovery available and
    * retry validation during startup, even when storage preparation fails. */
@@ -329,8 +322,8 @@ static bool wait_for_sd_result(bool record_pass) {
   }
 }
 
-/* Factory qualification may format the card. Wait for a definitive lookup
- * before checking it. Loader startup prepares its mounts on every boot. */
+/* Factory qualification may format the test card. Wait for a definitive
+ * lookup before touching the slot. */
 static void run_sd_check(void) {
   if (wait_for_sd_result(false)) return;
   const h2_h202_mfg_profile_t* profile = &h2_h202_mfg_profile;
@@ -364,6 +357,9 @@ static void run_sd_check(void) {
     if (unlock != H2_PAL_OK) fail("sd_unlock", unlock);
     printf("H202_MFG_SD stage=2 rc=%d\r\n", rc);
     if (rc == H2_PAL_OK) {
+      printf("H202_MFG_SD remove_test_card\r\n");
+      while (h2_bk7258_board_sd_present())
+        rtos_delay_milliseconds(H2_H202_MFG_SD_POLL_MS);
       (void)wait_for_sd_result(true);
       (void)h2_h202_mfg_startup_feedback(&s_startup_audio, s_runtime, profile,
                                          H2_H202_MFG_COLOR_GREEN,
@@ -388,7 +384,6 @@ static void run_startup(void) {
     if (rc != H2_PAL_OK) fail("startup_lock", rc);
     const int revision = validate_acceptance();
     rc = mount_file_point(NULL, H2_BK7258_DL_MOUNT_PATH);
-    if (rc == H2_PAL_OK) rc = mount_file_point(NULL, H2_BK7258_DATA_MOUNT_PATH);
     if (rc == H2_PAL_OK) {
       rc = h2_loader_package_recover_publish(
           s_runtime->fs, s_runtime->pref, s_runtime->mem,

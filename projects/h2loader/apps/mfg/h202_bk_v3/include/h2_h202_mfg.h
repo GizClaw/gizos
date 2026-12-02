@@ -291,7 +291,7 @@ unsigned h2_h202_mfg_stage_of(h2_h202_mfg_item_t item);
 
 /** Revision bound to the eleven results by
  * h2_loader_mfg_ensure_acceptance_revision. Change it with the criteria. */
-#define H2_H202_MFG_REVISION 0x20300001u
+#define H2_H202_MFG_REVISION 0x20300002u
 
 /** Read or record the SD pass in the current acceptance record. The caller
  * holds the Loader operation mutex. Record only after the board check passes.

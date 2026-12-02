@@ -5,6 +5,8 @@
 #include "h2_h202_board_config.h"
 #include "h2_runtime.h"
 
+int h2_h202_board_stage_fs_init_with_tf(h2_pal_fs_api_t* fs,
+                                        const char* mount_path);
 h2_pal_result_t h2_h202_input_init(void);
 const h2_pal_button_api_t* h2_h202_button_api(void);
 /** USB_INSERT, CHRG and DONE report ON when asserted; WHITE is on/off. */
