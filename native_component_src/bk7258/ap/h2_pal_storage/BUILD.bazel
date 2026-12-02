@@ -86,7 +86,11 @@ cc_test(
         "tests/test_h2_bk_platform_flash_fs.c",
     ] + _FLASH_PROTECTION_HEADER,
     conlyopts = H2_C11_OPTS,
-    copts = H2_WARNING_COPTS,
+    copts = H2_WARNING_COPTS + select({
+        # The pinned LittleFS lfs_ctz fallback uses unsigned unary minus.
+        "//tools/bazel/platforms:is_windows_x86_64": ["/wd4146"],
+        "//conditions:default": [],
+    }),
     includes = [
         "include",
         "tests",
