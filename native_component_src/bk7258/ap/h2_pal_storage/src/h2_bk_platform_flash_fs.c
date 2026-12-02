@@ -5,11 +5,7 @@
 #endif
 
 #if H2_BK_FLASH_FS_ENABLED
-#ifdef H2_BK_FLASH_FS_HOST_TEST
-#include "h2_bk_flash_fs_test_sdk.h"
-#else
-#include "driver/flash.h"
-#endif
+#include "h2_bk_flash_protection.h"
 #include "lfs.h"
 
 #include <limits.h>
@@ -25,8 +21,7 @@ static h2_bk_flash_fs_config_t s_volume;
 static size_t s_mount_len;
 static bool s_mounted;
 static bool s_open;
-static flash_protect_type_t s_protection;
-static bool s_protection_pending;
+static h2_bk_flash_protection_t s_protection;
 
 static int flash_address(const struct lfs_config* cfg, lfs_block_t block,
                          lfs_off_t off, lfs_size_t size, uint32_t* address) {
@@ -46,30 +41,17 @@ static int flash_read(const struct lfs_config* cfg, lfs_block_t block,
   return bk_flash_read_bytes(address, data, size) == BK_OK ? 0 : LFS_ERR_IO;
 }
 
-static int restore_flash_protection(void) {
-  if (!s_protection_pending) return 0;
-  if (bk_flash_set_protect_type(s_protection) != BK_OK) return LFS_ERR_IO;
-  s_protection_pending = false;
-  return 0;
-}
-
 static int flash_modify(const struct lfs_config* cfg, lfs_block_t block,
                         lfs_off_t off, const void* data, lfs_size_t size) {
   uint32_t address;
   int rc = flash_address(cfg, block, off, size, &address);
   if (rc != 0) return rc;
-  /* Retain the original protection across a failed restoration. */
-  if (restore_flash_protection() != 0) return LFS_ERR_IO;
-  s_protection = bk_flash_get_protect_type();
-  s_protection_pending = true;
-  if (bk_flash_set_protect_type(FLASH_PROTECT_NONE) != BK_OK) {
-    (void)restore_flash_protection();
+  if (h2_bk_flash_protection_open(&s_protection) != H2_PAL_OK)
     return LFS_ERR_IO;
-  }
   rc = data == NULL ? bk_flash_erase_sector(address)
                     : bk_flash_write_bytes(address, data, size);
-  const int restored = restore_flash_protection();
-  return rc == BK_OK && restored == 0 ? 0 : LFS_ERR_IO;
+  const int restored = h2_bk_flash_protection_restore(&s_protection);
+  return rc == BK_OK && restored == H2_PAL_OK ? 0 : LFS_ERR_IO;
 }
 
 static int flash_erase(const struct lfs_config* cfg, lfs_block_t block) {
@@ -358,7 +340,8 @@ int h2_bk_platform_flash_fs_init(const h2_bk_flash_fs_config_t* config,
 int h2_bk_platform_flash_fs_deinit(void) {
 #if H2_BK_FLASH_FS_ENABLED
   if (s_open) return H2_PAL_ERR_BUSY;
-  if (restore_flash_protection() != 0) return H2_PAL_ERR_IO;
+  if (h2_bk_flash_protection_restore(&s_protection) != H2_PAL_OK)
+    return H2_PAL_ERR_IO;
   if (s_mounted) {
     int rc = volume_result(lfs_unmount(&s_lfs));
     if (rc != H2_PAL_OK) return rc;

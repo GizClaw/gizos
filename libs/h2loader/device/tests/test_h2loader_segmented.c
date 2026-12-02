@@ -1,4 +1,4 @@
-#include "h2_loader_package.h"
+#include "../src/h2_loader_package_internal.h"
 #include "h2_loader_sha256.h"
 #include "h2_h2loader_host_package.h"
 

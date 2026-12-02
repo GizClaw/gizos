@@ -1,4 +1,5 @@
 #include "h2_loader_package.h"
+#include "h2_loader_package_internal.h"
 
 #include "h2_bundle_tar.h"
 #include "h2_bundle_archive.h"
@@ -1159,31 +1160,21 @@ static int layout_validator_finish(
   return H2_BUNDLE_OK;
 }
 
-int h2_loader_package_init_with_data_policy(
-    h2_loader_package_t* package, const h2_loader_package_config_t* config,
-    h2_loader_data_policy_t policy) {
+int h2_loader_package_init(h2_loader_package_t* package,
+                           const h2_loader_package_config_t* config) {
   int rc;
 
-  if (package == NULL || config == NULL || config->fs == NULL ||
-      (policy != H2_LOADER_DATA_INSTALL &&
-       policy != H2_LOADER_DATA_IMAGE_ONLY)) {
+  if (package == NULL || config == NULL || config->fs == NULL) {
     return H2_PAL_ERR_INVALID_ARG;
   }
   memset(package, 0, sizeof(*package));
   package->config = *config;
   package->config.package_path =
       default_if_empty(config->package_path, H2_LOADER_DEFAULT_PACKAGE_PATH);
-  /* The effective data mount is absent only for explicitly image-only
-   * contexts. Keep the normalized package storage and ABI unchanged. */
-  if (policy == H2_LOADER_DATA_IMAGE_ONLY) {
-    package->config.data_root = NULL;
-    package->config.installed_checksum_path = NULL;
-  } else {
-    package->config.data_root =
-        default_if_empty(config->data_root, H2_LOADER_DEFAULT_DATA_ROOT);
-    package->config.installed_checksum_path = default_if_empty(
-        config->installed_checksum_path, H2_LOADER_DEFAULT_CHECKSUM_PATH);
-  }
+  package->config.data_root =
+      default_if_empty(config->data_root, H2_LOADER_DEFAULT_DATA_ROOT);
+  package->config.installed_checksum_path = default_if_empty(
+      config->installed_checksum_path, H2_LOADER_DEFAULT_CHECKSUM_PATH);
   package->config.app_entry_path = default_if_empty(
       config->app_entry_path, H2_LOADER_DEFAULT_APP_ENTRY_PATH);
   package->config.app_writer = config->app_writer;
@@ -1196,18 +1187,6 @@ int h2_loader_package_init_with_data_policy(
                                      bundle_install_progress, package);
   }
   return rc == H2_BUNDLE_OK ? H2_PAL_OK : rc;
-}
-
-int h2_loader_package_init(h2_loader_package_t* package,
-                           const h2_loader_package_config_t* config) {
-  return h2_loader_package_init_with_data_policy(package, config,
-                                                 H2_LOADER_DATA_INSTALL);
-}
-
-h2_loader_data_policy_t h2_loader_package_data_policy(
-    const h2_loader_package_t* package) {
-  return package->config.data_root == NULL ? H2_LOADER_DATA_IMAGE_ONLY
-                                           : H2_LOADER_DATA_INSTALL;
 }
 
 int h2_loader_package_recover_publish(const h2_pal_fs_api_t* fs,

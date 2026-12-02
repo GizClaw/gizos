@@ -1,4 +1,5 @@
 #include "h2_loader_boot.h"
+#include "h2_loader_package_internal.h"
 #include "h2_loader_stage.h"
 #include "h2_loader_status.h"
 

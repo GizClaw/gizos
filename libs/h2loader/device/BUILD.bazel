@@ -8,6 +8,8 @@ package(default_visibility = ["//visibility:public"])
 
 _CORE_SOURCES = glob(["src/*.c"])
 
+_PACKAGE_PRIVATE_HEADERS = ["src/h2_loader_package_internal.h"]
+
 exports_files(glob([
     "include/*.h",
     "src/*.c",
@@ -28,6 +30,9 @@ cc_library(
     name = "api",
     hdrs = [":h2loader_headers"],
     includes = ["include"],
+    # Declared inputs for SDK-compiled Device sources. Keep src/ off the
+    # public include path and out of the public header inventory.
+    textual_hdrs = _PACKAGE_PRIVATE_HEADERS,
     deps = [
         "//libs/archive/bundle",
         "//libs/command",
@@ -49,7 +54,7 @@ h2_tasks(
 
 cc_library(
     name = "device",
-    srcs = [":device_sources"],
+    srcs = [":device_sources"] + _PACKAGE_PRIVATE_HEADERS,
     hdrs = [":h2loader_headers"],
     conlyopts = H2_C11_OPTS,
     copts = H2_WARNING_COPTS,
@@ -153,7 +158,7 @@ cc_test(
 
 cc_test(
     name = "h2loader_segmented_test",
-    srcs = ["tests/test_h2loader_segmented.c"],
+    srcs = ["tests/test_h2loader_segmented.c"] + _PACKAGE_PRIVATE_HEADERS,
     conlyopts = H2_C11_OPTS,
     copts = H2_WARNING_COPTS,
     target_compatible_with = HOST_TOOL_COMPATIBILITY,
