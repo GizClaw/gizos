@@ -39,6 +39,11 @@ static h2_fixed_window_t partition_window(bk_partition_t id) {
 void h2_bk_cp_try_fixed_app(void) {
 #ifdef BK_PARTITION_H2_BOOT_REQUEST
   h2_fixed_layout_t layout;
+  h2_fixed_window_t stage = {0};
+#ifdef BK_PARTITION_H2_STAGE
+  stage = partition_window(BK_PARTITION_H2_STAGE);
+  if (stage.size == 0u) return;
+#endif
   h2_fixed_boot_request_t request;
   uint32_t consumed = 0;
   /* Only the Loader image hands off; the board's partition table gives both
@@ -48,8 +53,8 @@ void h2_bk_cp_try_fixed_app(void) {
           partition_window(BK_PARTITION_APPLICATION1),
           partition_window(BK_PARTITION_S_APP),
           partition_window(BK_PARTITION_H2_BOOT_REQUEST), &layout) ||
-      !h2_fixed_layout_complete_app_window(
-          &layout, partition_window(BK_PARTITION_OTA_FINA_EXECUTIVE)) ||
+      !h2_fixed_layout_complete_app_window_with_stage(
+          &layout, partition_window(BK_PARTITION_OTA_FINA_EXECUTIVE), stage) ||
       layout.app_table)
     return;
   if (bk_flash_read_bytes(layout.control_offset, (uint8_t*)&request,

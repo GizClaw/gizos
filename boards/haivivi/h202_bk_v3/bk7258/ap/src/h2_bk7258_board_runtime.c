@@ -3,6 +3,7 @@
 #include "h2_bk_platform_core.h"
 #include "h2_bk_platform_image.h"
 #include "h2_pal_unsupported.h"
+#include "driver/flash_partition.h"
 #include <stdio.h>
 
 static h2_pal_fs_api_t s_fs;
@@ -11,7 +12,12 @@ int h2_bk7258_board_runtime_config(h2_runtime_config_t* config) {
   if (config == NULL) return H2_PAL_ERR_INVALID_ARG;
   int rc = h2_bk7258_board_init();
   if (rc != 0) return rc;
+#if defined(BK_PARTITION_H2_STAGE) && \
+    CONFIG_APPLICATION_PARTITION_OFFSET > CONFIG_S_APP_PARTITION_OFFSET
+  rc = h2_h202_board_stage_fs_init(&s_fs);
+#else
   rc = h2_bk7258_board_fs_init(&s_fs);
+#endif
   if (rc != 0) return rc;
   rc = h2_bk_platform_netif_monitor_init();
   if (rc != 0) return rc;
@@ -77,6 +83,11 @@ int h2_bk7258_board_runtime_config(h2_runtime_config_t* config) {
 int h2_bk7258_board_runtime_deinit(void) {
   int rc = h2_h202_audio_deinit();
   if (rc == 0) rc = h2_h202_led_deinit();
+#if defined(BK_PARTITION_H2_STAGE) && \
+    CONFIG_APPLICATION_PARTITION_OFFSET > CONFIG_S_APP_PARTITION_OFFSET
+  if (rc == 0) rc = h2_h202_board_stage_fs_deinit();
+#else
   if (rc == 0) rc = h2_bk7258_board_fs_deinit();
+#endif
   return rc;
 }

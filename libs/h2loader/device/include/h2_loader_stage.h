@@ -4,9 +4,6 @@
 #include "h2_loader_metadata.h"
 #include "h2_loader_package.h"
 
-#define H2_LOADER_STAGE_TMP_PATH H2_LOADER_DEFAULT_PACKAGE_PATH ".tmp"
-#define H2_LOADER_STAGE_PREV_PATH H2_LOADER_DEFAULT_PACKAGE_PATH ".prev"
-
 #ifdef __cplusplus
 extern "C" {
 #endif

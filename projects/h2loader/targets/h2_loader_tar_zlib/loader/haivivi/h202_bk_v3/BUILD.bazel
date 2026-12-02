@@ -62,9 +62,8 @@ firmware_native_component(
     name = "ap_launcher_component",
     srcs = [
         "ap/ap_main.c",
-        "ap/h2_h202_memory_stage.c",
     ],
-    hdrs = ["ap/h2_h202_memory_stage.h"],
+    hdrs = [],
     component_directory = "projects/h2loader/targets/h2_loader_tar_zlib/loader/haivivi/h202_bk_v3/ap",
     component_name = "ap",
     data = ["ap/CMakeLists.txt"],
@@ -104,10 +103,7 @@ firmware_native_component(
 
 cc_test(
     name = "launcher_test",
-    srcs = [
-        "ap/h2_h202_memory_stage.c",
-        "tests/test_loader_launcher.c",
-    ],
+    srcs = ["tests/test_loader_launcher.c"],
     conlyopts = [
         "-std=c11",
         "-Wall",
@@ -133,10 +129,7 @@ cc_test(
 cc_library(
     name = "loader_test_source",
     testonly = True,
-    textual_hdrs = [
-        "ap/ap_main.c",
-        "ap/h2_h202_memory_stage.h",
-    ],
+    textual_hdrs = ["ap/ap_main.c"],
 )
 
 firmware_version(

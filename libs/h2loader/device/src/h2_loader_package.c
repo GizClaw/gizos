@@ -1,5 +1,4 @@
 #include "h2_loader_package.h"
-#include "h2_loader_internal.h"
 
 #include "h2_bundle_tar.h"
 #include "h2_bundle_archive.h"
@@ -14,7 +13,6 @@
 #define H2_LOADER_IMAGE_IO_BUF_SIZE (64u * 1024u)
 #define H2_LOADER_SHA256_SIZE 32u
 #define H2_LOADER_MANIFEST_MAX 512u
-#define H2_LOADER_EMPTY_DATA_TAR_LIMIT (64u * 1024u)
 
 typedef struct h2_loader_disk_writer {
   const h2_pal_disk_api_t* disk;
@@ -44,7 +42,6 @@ typedef struct h2_loader_layout_validator {
   char last_data_path[H2_BUNDLE_PATH_MAX];
   int manifest_seen;
   int data_seen;
-  int image_only;
   int image_digest_started;
   size_t entry_index;
   uint8_t manifest_data[H2_LOADER_MANIFEST_MAX];
@@ -806,7 +803,6 @@ static int layout_validator_start_entry(h2_loader_layout_validator_t* validator,
     return H2_BUNDLE_OK;
   }
   if (path_starts_with(entry->path, "data/")) {
-    if (validator->image_only) return H2_PAL_ERR_UNSUPPORTED;
     const char* relative_path = entry->path + strlen("data/");
     static const uint8_t separator = 0u;
 
@@ -1163,9 +1159,8 @@ static int layout_validator_finish(
   return H2_BUNDLE_OK;
 }
 
-static int package_init(h2_loader_package_t* package,
-                        const h2_loader_package_config_t* config,
-                        bool image_only) {
+int h2_loader_package_init(h2_loader_package_t* package,
+                           const h2_loader_package_config_t* config) {
   int rc;
 
   if (package == NULL || config == NULL || config->fs == NULL) {
@@ -1177,10 +1172,8 @@ static int package_init(h2_loader_package_t* package,
       default_if_empty(config->package_path, H2_LOADER_DEFAULT_PACKAGE_PATH);
   package->config.data_root =
       default_if_empty(config->data_root, H2_LOADER_DEFAULT_DATA_ROOT);
-  package->config.installed_checksum_path =
-      image_only ? NULL
-                 : default_if_empty(config->installed_checksum_path,
-                                    H2_LOADER_DEFAULT_CHECKSUM_PATH);
+  package->config.installed_checksum_path = default_if_empty(
+      config->installed_checksum_path, H2_LOADER_DEFAULT_CHECKSUM_PATH);
   package->config.app_entry_path = default_if_empty(
       config->app_entry_path, H2_LOADER_DEFAULT_APP_ENTRY_PATH);
   package->config.app_writer = config->app_writer;
@@ -1193,16 +1186,6 @@ static int package_init(h2_loader_package_t* package,
                                      bundle_install_progress, package);
   }
   return rc == H2_BUNDLE_OK ? H2_PAL_OK : rc;
-}
-
-int h2_loader_package_init(h2_loader_package_t* package,
-                           const h2_loader_package_config_t* config) {
-  return package_init(package, config, false);
-}
-
-int h2_loader_package_init_image_only(
-    h2_loader_package_t* package, const h2_loader_package_config_t* config) {
-  return package_init(package, config, true);
 }
 
 int h2_loader_package_recover_publish(const h2_pal_fs_api_t* fs,
@@ -1308,7 +1291,7 @@ static h2_bundle_digest_api_t segment_digest(h2_loader_package_t* package) {
   };
 }
 
-static int check_empty_data_tar(void* user, const uint8_t* data, size_t len) {
+static int require_empty_data_tar(void* user, const uint8_t* data, size_t len) {
   (void)user;
   for (size_t i = 0; i < len; ++i) {
     if (data[i] != 0u) return H2_PAL_ERR_UNSUPPORTED;
@@ -1328,19 +1311,18 @@ static int inspect_segmented_path(h2_loader_package_t* package,
   if (rc != H2_PAL_OK) return rc;
   rc = h2_bundle_segmented_inspect(h2_bundle_segmented_file_read, &source,
                                    stat.size, &digest, &inspection->segments);
-  if (rc == H2_PAL_OK && h2_loader_package_is_image_only(package)) {
+  if (rc == H2_PAL_OK && package->config.installed_checksum_path == NULL) {
     const h2_bundle_segmented_manifest_t* m = &inspection->segments;
     static const char empty_sha256[] =
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     if (m->data_bytes != 0u || m->pixa_bytes != 0u ||
-        m->data.size > H2_LOADER_EMPTY_DATA_TAR_LIMIT ||
+        m->data.size > 64u * 1024u ||
         strcmp(m->data_sha256, empty_sha256) != 0) {
       rc = H2_PAL_ERR_UNSUPPORTED;
     } else {
-      /* Empty TAR has no records other than zero terminators and padding. */
       rc = h2_bundle_segmented_inflate(h2_bundle_segmented_file_read, &source,
                                        &m->data, package->config.allocator,
-                                       check_empty_data_tar, NULL);
+                                       require_empty_data_tar, NULL);
     }
   }
   int close_rc = h2_pal_fs_close(source.fs, source.file);
@@ -1395,7 +1377,6 @@ int h2_loader_package_inspect_path(
   validator.app_entry_path = package->config.app_entry_path;
   validator.digest = &package->config.digest;
   validator.inspection = out_inspection;
-  validator.image_only = h2_loader_package_is_image_only(package);
   validator.reading_header = 1;
 
   rc = h2_pal_fs_open(package->config.fs, archive_path, H2_PAL_FS_OPEN_READ,
@@ -1490,6 +1471,9 @@ int h2_loader_package_inspect_path(
     return H2_BUNDLE_ERR_ZLIB;
   }
   rc = layout_validator_finish(&validator);
+  if (rc == H2_PAL_OK && package->config.installed_checksum_path == NULL &&
+      (validator.data_seen || !validator.manifest_seen))
+    rc = H2_PAL_ERR_UNSUPPORTED;
   layout_validator_abort(&validator);
   return rc;
 }
@@ -1582,7 +1566,7 @@ int h2_loader_package_plan_install(
       return rc;
     }
   }
-  if (h2_loader_package_is_image_only(package)) return H2_PAL_OK;
+  if (package->config.installed_checksum_path == NULL) return H2_PAL_OK;
   rc = installed_data_checksum_matches(package, inspection, &matches);
   if (rc != H2_PAL_OK) {
     return rc;
@@ -1601,7 +1585,6 @@ int h2_loader_package_install_staged(h2_loader_package_t* package,
   if (package == NULL || identity == NULL || !identity->valid) {
     return H2_PAL_ERR_INVALID_ARG;
   }
-  if (h2_loader_package_is_image_only(package)) return H2_PAL_ERR_UNSUPPORTED;
   {
     int rc = verify_archive_checksum(package, identity);
     if (rc != H2_PAL_OK) {
@@ -1727,7 +1710,7 @@ int h2_loader_package_install_to(
       inspection->data_checksum_len > sizeof(inspection->data_checksum) ||
       (plan->update_app != 0 && plan->update_app != 1) ||
       (plan->update_data != 0 && plan->update_data != 1) ||
-      (h2_loader_package_is_image_only(package) && plan->update_data) ||
+      (plan->update_data && package->config.installed_checksum_path == NULL) ||
       destination_partition_id == 0u || inspection->manifest.image_size == 0u ||
       (inspection->manifest.role != H2_LOADER_IMAGE_ROLE_APP &&
        inspection->manifest.role != H2_LOADER_IMAGE_ROLE_H2LOADER) ||

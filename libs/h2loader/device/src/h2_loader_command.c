@@ -1,6 +1,5 @@
 #include "h2_loader_command.h"
 #include "h2_loader_status.h"
-#include "h2_loader_internal.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -9,7 +8,9 @@
 
 #define H2_LOADER_STAGE_CHUNK 1024u
 #define H2_LOADER_STAGE_READ_TIMEOUT_MS 60000u
-#define H2_LOADER_STAGE_PATH H2_LOADER_DEFAULT_PACKAGE_PATH
+#define H2_LOADER_STAGE_TMP_PATH "/dl/update.tar.zlib.tmp"
+#define H2_LOADER_STAGE_PATH "/dl/update.tar.zlib"
+#define H2_LOADER_STAGE_PREV_PATH "/dl/update.tar.zlib.prev"
 #define H2_LOADER_WIFI_READY_POLL_MS 250u
 #define H2_LOADER_WIFI_READY_TIMEOUT_MS 30000u
 #define H2_LOADER_WIFI_SCAN_DEFAULT_LIMIT 16u
@@ -1140,8 +1141,10 @@ static int h2loader_reboot_transition(void* user) {
 
   printf("H2_LOADER_REBOOT target=%s result=accepted\n", context->target);
   context->emitted = 1;
-  /* Give the transport a bounded chance to publish the accepted request.
-     Once accepted, a missing peer ACK must not cancel installation or reset. */
+  /* Give the transport a bounded chance to publish the accepted transition
+     before disruptive teardown. The lifecycle request is already durable,
+     so a missing peer ACK must not cancel installation or the whole-device
+     reset. */
   (void)h2_command_flush(&self->command);
   return H2_PAL_OK;
 }
@@ -1185,16 +1188,9 @@ static h2_pal_result_t h2loader_reboot_handler_unlocked(
   }
   if (strcmp(argv[2], "upgrade") == 0) {
     transition.target = "upgrade";
-    const bool installs_before_reboot =
-        h2_loader_package_is_image_only(&self->config.loader->package) &&
-        self->config.loader->status.stage.valid;
     rc = h2_loader_reboot_upgrade_with_transition(
         self->config.loader, h2loader_reboot_transition, &transition);
     h2loader_reboot_failure(&transition, rc);
-    if (installs_before_reboot && rc != H2_PAL_OK && transition.emitted) {
-      printf("H2_LOADER_REBOOT_FINAL target=upgrade result=fail code=%d\n", rc);
-      (void)h2_command_flush(&self->command);
-    }
     return (h2_pal_result_t)rc;
   }
   if (strcmp(argv[2], "app") != 0) {

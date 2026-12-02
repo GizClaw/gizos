@@ -19,6 +19,11 @@ const char* h2_bk7258_board_ble_local_name(void);
 /** Publish the SD filesystem before startup. Mounting is explicit via prepare.
  */
 int h2_bk7258_board_fs_init(h2_pal_fs_api_t* fs);
+/** Publish a Flash-backed /dl for layouts declaring h2_stage. /data uses SD.
+ * Mounting is lazy. Calls to /dl are serialized by the Loader operation owner.
+ */
+int h2_h202_board_stage_fs_init(h2_pal_fs_api_t* fs);
+int h2_h202_board_stage_fs_deinit(void);
 /** Read the card socket switch. Call after board initialization. */
 bool h2_bk7258_board_sd_present(void);
 /** Qualify the inserted SD card before starting MFG. May format an inserted

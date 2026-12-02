@@ -1,10 +1,9 @@
 #include "h2_loader_boot.h"
+#include "h2_app_test_fs.h"
 #include "h2_loader_ble.h"
 #include "h2_loader_app_client.h"
 #include "h2_loader_status.h"
 #include "h2_loader_command.h"
-#include "h2_app_test_fs.h"
-#include "h2_loader_stage.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -2138,66 +2137,62 @@ static void test_install_hash_read_error_aborts(void) {
   check_package_destination(H2_PAL_ERR_IO, false, false);
 }
 
-static void test_volatile_stage_installs_before_reboot(void) {
+static int mount_stage_only(void* user, const char* path) {
+  (void)user;
+  assert(strcmp(path, "/dl") == 0);
+  return H2_PAL_OK;
+}
+
+static void test_image_only_stage_installs_after_reboot(void) {
   test_fixture_t fixture;
   fixture_init(&fixture, 1u);
-  h2_app_test_fs_t memory;
-  assert(h2_app_test_fs_init(&memory, &fixture.mem) == H2_PAL_OK);
-  fixture.config.package.fs = &memory.api;
-  assert(h2_loader_init_volatile_app_stage(&fixture.loader, &fixture.config) ==
+  h2_app_test_fs_t storage;
+  assert(h2_app_test_fs_init(&storage, &fixture.mem) == H2_PAL_OK);
+  fixture.config.package.fs = &storage.api;
+  fixture.config.mount_file_point = mount_stage_only;
+  assert(h2_loader_init_image_only(&fixture.loader, &fixture.config) ==
          H2_PAL_OK);
-  const h2_pal_fs_api_t* fs = fixture.config.package.fs;
-  h2_pal_fs_file_t* file = NULL;
-  size_t written = 0u;
-  assert(h2_loader_begin_stage(&fixture.loader, H2_LOADER_STAGE_TMP_PATH,
-                               H2_LOADER_STAGE_PREV_PATH) == H2_PAL_OK);
-  assert(h2_pal_fs_open(fs, H2_LOADER_STAGE_TMP_PATH,
+  h2_pal_fs_file_t* file;
+  size_t written;
+  assert(h2_loader_begin_stage(&fixture.loader, "/dl/update.tar.zlib.tmp",
+                               "/dl/update.tar.zlib.prev") == H2_PAL_OK);
+  assert(h2_pal_fs_open(&storage.api, H2_LOADER_DEFAULT_PACKAGE_PATH,
                         H2_PAL_FS_OPEN_WRITE_TRUNCATE, &file) == H2_PAL_OK);
-  assert(h2_pal_fs_write(fs, file, install_archive, sizeof(install_archive),
-                         &written) == H2_PAL_OK);
+  assert(h2_pal_fs_write(&storage.api, file, install_archive,
+                         sizeof(install_archive), &written) == H2_PAL_OK);
   assert(written == sizeof(install_archive));
-  assert(h2_pal_fs_sync(fs, file) == H2_PAL_OK);
-  assert(h2_pal_fs_close(fs, file) == H2_PAL_OK);
-  assert(h2_pal_fs_rename(fs, H2_LOADER_STAGE_TMP_PATH,
-                          H2_LOADER_DEFAULT_PACKAGE_PATH) == H2_PAL_OK);
-  assert(h2_loader_commit_stage(&fixture.loader, sizeof(install_archive),
-                                SHA_B) == H2_PAL_ERR_FORMAT);
+  assert(h2_pal_fs_close(&storage.api, file) == H2_PAL_OK);
   assert(h2_loader_commit_stage(&fixture.loader, sizeof(install_archive),
                                 SHA_A) == H2_PAL_OK);
-  assert(!find_record(&fixture, "stage")->present);
-  assert(h2_loader_read_status(&fixture.loader, &fixture.loader.status) ==
-         H2_PAL_OK);
-  assert(fixture.loader.status.stage.valid && fixture.writer_finishes == 0u);
+  assert(find_record(&fixture, "stage")->present);
+  assert(h2_loader_reboot_upgrade_with_transition(&fixture.loader, NULL,
+                                                  NULL) == H2_PAL_OK);
+  assert(fixture.reboot_calls == 1u && fixture.next_partition == 1u);
+  assert(fixture.writer_finishes == 0u);
+  h2_loader_deinit(&fixture.loader);
 
+  /* A cold Loader instance resumes using only the persisted package and Pref.
+   */
+  assert(h2_loader_init_image_only(&fixture.loader, &fixture.config) ==
+         H2_PAL_OK);
   fixture.reader_result = H2_PAL_ERR_NOT_FOUND;
   fixture.writer_write_result = H2_PAL_ERR_WRITE;
-  assert(h2_loader_reboot_upgrade_with_transition(
-             &fixture.loader, reboot_transition, &fixture) != H2_PAL_OK);
-  assert(fixture.reboot_calls == 0u && fixture.next_partition == 1u);
-  assert(fixture.loader.status.stage.valid &&
-         !fixture.loader.status.partition_2.valid);
-  fixture.writer_write_result = H2_PAL_OK;
-  assert(h2_loader_reboot_upgrade_with_transition(
-             &fixture.loader, reboot_transition, &fixture) == H2_PAL_OK);
-  assert(fixture.reboot_calls == 1u && fixture.next_partition == 2u);
-  assert(fixture.writer_finishes == 1u);
-  assert(memcmp(fixture.partition_bytes[1], "firmware", 8u) == 0);
-  assert(fixture.loader.status.partition_2.valid);
-  int persisted = 0;
-  assert(!read_metadata(&fixture, H2_LOADER_METADATA_SLOT_STAGE, &persisted)
-              .valid);
-  h2_loader_deinit(&fixture.loader);
-  assert(h2_app_test_fs_deinit(&memory) == H2_PAL_OK);
-  assert(h2_app_test_fs_init(&memory, &fixture.mem) == H2_PAL_OK);
-  assert(h2_loader_init_volatile_app_stage(&fixture.loader, &fixture.config) ==
-         H2_PAL_OK);
-  assert(!fixture.loader.status.stage.valid);
   h2_loader_startup_action_t action;
+  assert(h2_loader_startup(&fixture.loader, &action) != H2_PAL_OK);
+  assert(fixture.reboot_calls == 1u && fixture.loader.status.stage.valid);
+  h2_loader_deinit(&fixture.loader);
+
+  assert(h2_loader_init_image_only(&fixture.loader, &fixture.config) ==
+         H2_PAL_OK);
+  fixture.writer_write_result = H2_PAL_OK;
   assert(h2_loader_startup(&fixture.loader, &action) == H2_PAL_OK);
   assert(action == H2_LOADER_STARTUP_ACTION_REBOOTING_APP);
-  assert(fixture.reboot_calls == 2u && fixture.writer_finishes == 1u);
+  assert(fixture.reboot_calls == 2u && fixture.next_partition == 2u);
+  assert(fixture.writer_finishes == 1u &&
+         fixture.loader.status.partition_2.valid);
+  assert(memcmp(fixture.partition_bytes[1], "firmware", 8u) == 0);
   h2_loader_deinit(&fixture.loader);
-  assert(h2_app_test_fs_deinit(&memory) == H2_PAL_OK);
+  assert(h2_app_test_fs_deinit(&storage) == H2_PAL_OK);
 }
 
 static void test_ble_identity_capacity(void) {
@@ -2728,7 +2723,7 @@ int main(void) {
   test_current_loader_identity_ignores_foreign_metadata();
   test_read_current_loader_identity();
   test_stats_observes_installed_checksum();
-  test_volatile_stage_installs_before_reboot();
+  test_image_only_stage_installs_after_reboot();
   test_plan_missing_destination();
   test_install_verified_destination_does_not_abort();
   test_install_hash_mismatch_aborts();
