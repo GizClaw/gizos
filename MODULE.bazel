@@ -80,6 +80,9 @@ http_archive = use_repo_rule(
 # the same canonical protocol, without copying root-only overrides.
 http_archive(
     name = "gizclaw_c_sdk",
+    # Backport GizClaw/gizclaw#1689 until a released SDK archive includes it.
+    patch_strip = 1,
+    patches = ["//third_party/gizclaw_c_sdk_patch:mhs_discovery.patch"],
     sha256 = "d31c5615846a878d344a762af9450636af5ed0b37e2283d105d6c1520f1e5700",
     strip_prefix = "gizclaw-c-sdk-0.35.15",
     urls = ["https://static-volc.gizclaw.com/bazel/archives/gizclaw_c_sdk/gizclaw-c-sdk-0.35.15.tar.gz"],

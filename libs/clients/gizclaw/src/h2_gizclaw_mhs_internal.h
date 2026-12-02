@@ -1,6 +1,7 @@
 #ifndef H2_GIZCLAW_MHS_INTERNAL_H
 #define H2_GIZCLAW_MHS_INTERNAL_H
 
+#include "gzc_client.h"
 #include "h2_gizclaw_config.h"
 #include "h2_runtime.h"
 
@@ -20,6 +21,11 @@ size_t h2_gizclaw_mhs_builtins_internal(h2_gizclaw_mhs_builtin_t* context,
                                         h2_gizclaw_mhs_device_t* devices);
 int h2_gizclaw_mhs_validate_internal(const h2_gizclaw_mhs_device_t* devices,
                                      size_t count);
+/* Registers the validated device table with the SDK before it connects. */
+int h2_gizclaw_mhs_register_internal(gzc_client_t* client,
+                                     const h2_gizclaw_mhs_device_t* devices,
+                                     size_t count,
+                                     const h2_pal_mem_api_t* allocator);
 int h2_gizclaw_mhs_request_internal(
     const h2_gizclaw_mhs_device_t* devices, size_t count, bool write,
     const h2_pal_mem_api_t* allocator, h2_gizclaw_rpc_bytes_t request,

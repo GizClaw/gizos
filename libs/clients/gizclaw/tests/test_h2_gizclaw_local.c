@@ -1,6 +1,7 @@
 #include "h2_desktop_platform.h"
 #include "h2_gizclaw_local.h"
 #include "h2_gizclaw_service.h"
+#include "payload/system.pb.h"
 #include "payload/tool.pb.h"
 #include "pb_decode.h"
 #include "pb_encode.h"
@@ -89,6 +90,12 @@ static int wifi_read(void* u, h2_gizclaw_mhs_read_t* out) {
                                                    .connected = false};
   return H2_PAL_OK;
 }
+static int display_read(void* u, h2_gizclaw_mhs_read_t* out) {
+  (void)u;
+  out->display.has_brightness_percent = true;
+  out->display.brightness_percent = 40u;
+  return H2_PAL_OK;
+}
 static void completed(void* u, int rc) {
   fixture_t* f = u;
   f->completion_thread = pthread_self();
@@ -168,6 +175,57 @@ static void done(h2_gizclaw_local_call_t** c) {
   assert(h2_gizclaw_local_call_complete(*c, H2_PAL_OK) == H2_PAL_OK);
   assert(h2_gizclaw_local_call_release(c) == H2_PAL_OK && *c == NULL);
 }
+typedef struct discovered_mhs {
+  bool speaker;
+  bool display;
+} discovered_mhs_t;
+
+static bool decode_mhs_capability(pb_istream_t* stream, const pb_field_t* field,
+                                  void** user) {
+  (void)field;
+  discovered_mhs_t* found = *user;
+  bytes_t id = {0};
+  bytes_t write_field = {0};
+  gizclaw_rpc_v1_MhsV0InstanceCapability capability = {
+      .id = {.funcs.decode = get_bytes, .arg = &id},
+      .write_fields = {.funcs.decode = get_bytes, .arg = &write_field}};
+  if (!pb_decode(stream, gizclaw_rpc_v1_MhsV0InstanceCapability_fields,
+                 &capability))
+    return false;
+  if (capability.hwd == gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_SPEAKER) {
+    assert(!found->speaker);
+    assert(id.size == sizeof("speaker.fixture") - 1u);
+    assert(memcmp(id.data, "speaker.fixture", id.size) == 0);
+    assert(write_field.size == sizeof("volume_percent") - 1u);
+    assert(memcmp(write_field.data, "volume_percent", write_field.size) == 0);
+    found->speaker = true;
+    return true;
+  }
+  assert(capability.hwd == gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_DISPLAY);
+  assert(!found->display);
+  assert(id.size == sizeof("display.fixture") - 1u);
+  assert(memcmp(id.data, "display.fixture", id.size) == 0);
+  assert(write_field.size == 0u);
+  found->display = true;
+  return true;
+}
+
+static void check_mhs_discovery(h2_gizclaw_service_t* service) {
+  h2_gizclaw_local_call_t* call =
+      submit(service, H2_GIZCLAW_RPC_CLIENT_RPC_METHODS_LIST, NULL, 0);
+  h2_gizclaw_local_result_t view = wait_call(call);
+  assert(view.result == H2_PAL_OK && !view.has_error);
+  discovered_mhs_t found = {0};
+  gizclaw_rpc_v1_ClientRpcMethodsListResponse methods = {
+      .mhs_v0 = {.funcs.decode = decode_mhs_capability, .arg = &found}};
+  pb_istream_t stream =
+      pb_istream_from_buffer(view.payload.data, view.payload.len);
+  assert(pb_decode(&stream, gizclaw_rpc_v1_ClientRpcMethodsListResponse_fields,
+                   &methods));
+  assert(found.speaker && found.display);
+  done(&call);
+}
+
 static void wait_counter(_Atomic int* value, int target) {
   for (unsigned i = 0; i < 5000 && atomic_load(value) < target; ++i)
     assert(h2_pal_time_sleep_ms(h2_desktop_platform_time_api(), 1u) ==
@@ -179,22 +237,29 @@ int main(void) {
   fixture_t f = {.volume = 77u, .muted = true};
   const h2_gizclaw_tool_handler_t tool = {H2_GIZCLAW_TOOL_DEVICE_FIND,
                                           product_find, &f};
+  static const char* const speaker_fields[] = {"volume_percent"};
   const h2_gizclaw_mhs_device_t devices[] = {
       {.id = "speaker.fixture",
        .hwd = gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_SPEAKER,
        .read = speaker_read,
        .write = speaker_write,
-       .user = &f},
+       .user = &f,
+       .write_fields = speaker_fields,
+       .write_field_count = 1u},
+      {.id = "display.fixture",
+       .hwd = gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_DISPLAY,
+       .read = display_read},
       {.id = "wifi.fixture",
        .hwd = gizclaw_rpc_v1_ClientHwd_CLIENT_HWD_WIFI,
        .read = wifi_read}};
-  const h2_gizclaw_config_t config = {.allocator = &memory,
-                                      .time = h2_desktop_platform_time_api(),
-                                      .model = "local-fixture",
-                                      .tool_handlers = &tool,
-                                      .tool_handler_count = 1,
-                                      .mhs_devices = devices,
-                                      .mhs_device_count = 2};
+  const h2_gizclaw_config_t config = {
+      .allocator = &memory,
+      .time = h2_desktop_platform_time_api(),
+      .model = "local-fixture",
+      .tool_handlers = &tool,
+      .tool_handler_count = 1,
+      .mhs_devices = devices,
+      .mhs_device_count = sizeof(devices) / sizeof(devices[0])};
   const h2_gizclaw_service_config_t setup = {
       .client_config = &config,
       .task = &tasks,
@@ -205,6 +270,7 @@ int main(void) {
   h2_gizclaw_service_t* d = NULL;
   assert(h2_gizclaw_service_init(&setup, &d) == H2_PAL_OK && d);
   assert(h2_gizclaw_local_start(d) == H2_PAL_OK);
+  check_mhs_discovery(d);
   assert(h2_gizclaw_local_retain(d) == H2_PAL_OK);
   h2_gizclaw_service_t* borrow = d;
   assert(h2_gizclaw_local_release(&borrow) == H2_PAL_OK && !borrow);

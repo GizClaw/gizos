@@ -480,6 +480,10 @@ h2_pal_result_t h2_gizclaw_local_create_internal(
         .mhs_userdata = rpc};
     rc = h2_gizclaw_result_from_gzc(
         gzc_client_create(&registry, &rpc->dispatcher));
+    if (rc == H2_PAL_OK)
+      rc = h2_gizclaw_result_from_gzc(h2_gizclaw_mhs_register_internal(
+          rpc->dispatcher, config->mhs_devices, config->mhs_device_count,
+          config->allocator));
   }
   return rc;
 }
