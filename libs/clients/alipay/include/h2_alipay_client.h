@@ -224,6 +224,13 @@ h2_pal_result_t h2_alipay_client_get_balance_bitmap(
     const h2_alipay_client_config_t* config, char bitmap[32][14],
     h2_alipay_client_result_t* out);
 
+/** Query the child-watch balance as an exact, nonnegative amount in fen.
+ * Only writes amount_fen on success. An invalid or out-of-range amount
+ * returns H2_PAL_ERR_FORMAT. Blocking worker only. */
+h2_pal_result_t h2_alipay_client_get_balance_fen(
+    const h2_alipay_client_config_t* config, uint64_t* amount_fen,
+    h2_alipay_client_result_t* out);
+
 /** One explicit query, then (when authorized by its response) finishBind.
  * session comes from get_binding_code and remains caller-owned. PENDING/OK
  * means poll again; transport failures preserve the pending session. Validated

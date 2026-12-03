@@ -270,6 +270,7 @@ typedef enum {
   BIZ_CMD_UNKNOWN = 1000,
 } alipay_biz_process_cmd_t;
 
+/* The caller borrows the reply until the next successful call or release. */
 retval_e alipay_biz_process_entry(const uint8_t* input, uint32_t input_length,
                                   uint8_t** output, uint32_t* output_length);
 retval_e alipay_provision_ota(const char* appid);

@@ -30,13 +30,14 @@ static uint8_t s_nfc_multi_arch;
 static uint32_t s_nfc_mtu = 20u;
 static bool s_nfc_trusted, s_nfc_no_reminder;
 static char s_nfc_debug_token[128];
-static uint8_t s_sync_reply[2048];
+enum { SYNC_REPLY_CAPACITY = 2048, NFC_BLE_FRAME_CAPACITY = 2048 };
+static uint8_t* s_sync_reply;
 static h2_alipay_md5_aes_keyset_t* s_nfc_keys;
 static struct {
   bool first, vip;
   size_t received, expected;
   char token[64];
-  uint8_t input[2048], reply[2048];
+  uint8_t* input;
 } s_nfc_ble = {.first = true};
 H2_ATOMIC_DEFINE_STATIC(bool, s_query_canceled, false);
 H2_ATOMIC_DEFINE_STATIC(bool, s_transit_canceled, false);
@@ -86,6 +87,16 @@ static void clear_tap_settings(void) {
   (void)nfc_remove_guide();
 }
 
+static void reset_nfc_ble_frame(void) {
+  if (s_nfc_ble.input != NULL) {
+    h2_alipay_client_wipe(s_nfc_ble.input, NFC_BLE_FRAME_CAPACITY);
+    h2_pal_mem_free(s_config.mem, s_nfc_ble.input);
+    s_nfc_ble.input = NULL;
+  }
+  s_nfc_ble.first = true;
+  s_nfc_ble.received = s_nfc_ble.expected = 0u;
+}
+
 static void clear_scan(void) {
   h2_alipay_scan_close(s_scan);
   s_scan = NULL;
@@ -95,6 +106,7 @@ static void clear_scan(void) {
   s_tap = NULL;
   s_nfc_trusted = false;
   s_nfc_no_reminder = false;
+  reset_nfc_ble_frame();
   h2_alipay_client_wipe(&s_nfc_ble, sizeof(s_nfc_ble));
   s_nfc_ble.first = true;
 }
@@ -407,7 +419,7 @@ static int sync_render(yyjson_mut_doc* document, uint8_t** output,
   size_t size = 0u;
   char* compact = yyjson_mut_write_opts(document, 0u, allocator, &size, NULL);
   if (compact == NULL) return H2_PAL_ERR_NO_MEMORY;
-  uint8_t formatted[sizeof(s_sync_reply)];
+  uint8_t formatted[SYNC_REPLY_CAPACITY];
   size_t written = 0u;
   bool quoted = false, escaped = false;
   char parents[64];
@@ -471,8 +483,12 @@ static int sync_render(yyjson_mut_doc* document, uint8_t** output,
     else
       escaped = false;
   }
+  if (rc == H2_PAL_OK && s_sync_reply == NULL) {
+    s_sync_reply = h2_pal_mem_alloc(s_config.mem, SYNC_REPLY_CAPACITY);
+    if (s_sync_reply == NULL) rc = H2_PAL_ERR_NO_MEMORY;
+  }
   if (rc == H2_PAL_OK) {
-    memset(s_sync_reply, 0, sizeof(s_sync_reply));
+    memset(s_sync_reply, 0, SYNC_REPLY_CAPACITY);
     memcpy(s_sync_reply, formatted, written);
     *output = s_sync_reply;
     *length = (uint32_t)written;
@@ -485,7 +501,7 @@ static int sync_render(yyjson_mut_doc* document, uint8_t** output,
 
 retval_e alipay_biz_process_entry(const uint8_t* input, uint32_t size,
                                   uint8_t** output, uint32_t* length) {
-  if (size >= sizeof(s_sync_reply)) return (retval_e)BIZ_CMD_UNKNOWN;
+  if (size >= SYNC_REPLY_CAPACITY) return (retval_e)BIZ_CMD_UNKNOWN;
   if (input == NULL || output == NULL || length == NULL)
     return ALIPAY_RV_WRONG_PARAM;
   int rc = h2_pal_mutex_lock(s_sync, s_lock);
@@ -1755,8 +1771,7 @@ static int nfc_receive(alipay_nfc_pay_reader_context_t context,
   alipay_nfc_pay_error_t error = NFC_PAYMENT_FAIL_ERROR_UNKNOWN_TAG;
   if (rc == H2_PAL_OK && details.tag.type == 5u) {
     if (context != NFC_PAY_READER_CONTEXT_WITHIN_ALIPAY_WALLET) {
-      s_nfc_ble.first = true;
-      s_nfc_ble.received = s_nfc_ble.expected = 0u;
+      reset_nfc_ble_frame();
     }
     error = NFC_PAYMENT_FAIL_ERROR_UNSUPPORT_WITHOUT_NETWORK;
     rc = H2_PAL_ERR_UNSUPPORTED;
@@ -1801,8 +1816,7 @@ static int nfc_receive(alipay_nfc_pay_reader_context_t context,
   }
   if (context != NFC_PAY_READER_CONTEXT_WITHIN_ALIPAY_WALLET && amount != NULL)
     memcpy(amount, details.amount, 16u);
-  s_nfc_ble.first = true;
-  s_nfc_ble.received = s_nfc_ble.expected = 0u;
+  reset_nfc_ble_frame();
   s_nfc_ble.vip = details.tag.type == 3u;
   if (context != NFC_PAY_READER_CONTEXT_WITHIN_ALIPAY_WALLET)
     memcpy(s_nfc_ble.token, details.tag.token, sizeof(s_nfc_ble.token));
@@ -1884,25 +1898,29 @@ int alipay_npay_ble_recv_data_handle(const uint8_t* data, uint32_t length) {
   int rc = h2_pal_mutex_lock(s_sync, s_lock);
   if (rc != H2_PAL_OK) return 99;
   if (s_nfc_ble.first) {
-    if (length < 10u || length > sizeof(s_nfc_ble.input)) {
+    if (length < 10u || length > NFC_BLE_FRAME_CAPACITY) {
       (void)finish(H2_PAL_ERR_INVALID_ARG);
       return 99;
     }
     uint32_t payload = ((uint32_t)data[6] << 24u) | ((uint32_t)data[7] << 16u) |
                        ((uint32_t)data[8] << 8u) | data[9];
-    if (payload > sizeof(s_nfc_ble.input) - 11u) {
+    if (payload > NFC_BLE_FRAME_CAPACITY - 11u) {
       (void)finish(H2_PAL_ERR_NO_SPACE);
       return 99;
+    }
+    s_nfc_ble.input = h2_pal_mem_alloc(s_config.mem, NFC_BLE_FRAME_CAPACITY);
+    if (s_nfc_ble.input == NULL) {
+      (void)finish(H2_PAL_ERR_NO_MEMORY);
+      return 30;
     }
     s_nfc_ble.first = false;
     s_nfc_ble.expected = (size_t)payload + 10u;
     s_nfc_ble.received = length;
-    h2_alipay_client_wipe(s_nfc_ble.input, sizeof(s_nfc_ble.input));
     memcpy(s_nfc_ble.input, data, length);
     if (s_nfc_ble.received != s_nfc_ble.expected)
       return finish(H2_PAL_OK) == H2_PAL_OK ? 0 : 99;
   } else if (s_nfc_ble.received < s_nfc_ble.expected) {
-    if (length >= sizeof(s_nfc_ble.input) - s_nfc_ble.received) {
+    if (length >= NFC_BLE_FRAME_CAPACITY - s_nfc_ble.received) {
       (void)finish(H2_PAL_ERR_NO_SPACE);
       return 99;
     }
@@ -1912,7 +1930,8 @@ int alipay_npay_ble_recv_data_handle(const uint8_t* data, uint32_t length) {
       return finish(H2_PAL_OK) == H2_PAL_OK ? 0 : 99;
   }
   size_t payload_length = s_nfc_ble.received - 10u;
-  char* payload = h2_pal_mem_alloc(s_config.mem, payload_length + 1u);
+  const h2_pal_mem_api_t* mem = s_config.mem;
+  char* payload = h2_pal_mem_alloc(mem, payload_length + 1u);
   if (payload == NULL) {
     (void)finish(H2_PAL_ERR_NO_MEMORY);
     return 30;
@@ -1931,31 +1950,39 @@ int alipay_npay_ble_recv_data_handle(const uint8_t* data, uint32_t length) {
            ? h2_alipay_tap_verify_device(s_config.crypto, parts[3], parts[4])
            : H2_PAL_ERR_FORMAT;
   int result = 52;
+  uint8_t* reply = NULL;
   size_t encrypted_length = 0u, reply_length = 0u;
   if (rc == H2_PAL_OK) {
     memset(&s_payment, 0, sizeof(s_payment));
     rc = ensure_tap();
-    if (rc == H2_PAL_OK && prefix_length <= sizeof(s_nfc_ble.reply) - 266u)
+    if (rc == H2_PAL_OK) {
+      if (prefix_length > NFC_BLE_FRAME_CAPACITY - 266u) {
+        rc = H2_PAL_ERR_NO_SPACE;
+      } else {
+        reply = h2_pal_mem_alloc(mem, NFC_BLE_FRAME_CAPACITY);
+        if (reply == NULL) rc = H2_PAL_ERR_NO_MEMORY;
+      }
+    }
+    if (rc == H2_PAL_OK)
       rc = h2_alipay_tap_connected_reply(
           s_tap, parts[3], s_nfc_ble.token, s_nfc_ble.vip,
-          s_nfc_ble.reply + 10u + prefix_length, &encrypted_length, &s_payment);
-    else if (rc == H2_PAL_OK)
-      rc = H2_PAL_ERR_NO_SPACE;
-    result = rc == H2_PAL_OK ? 0 : 99;
+          reply + 10u + prefix_length, &encrypted_length, &s_payment);
+    result = rc == H2_PAL_OK ? 0 : rc == H2_PAL_ERR_NO_MEMORY ? 30 : 99;
     if (rc == H2_PAL_OK) {
       size_t size = prefix_length + encrypted_length;
-      memcpy(s_nfc_ble.reply, s_nfc_ble.input, prefix_length + 10u);
+      memcpy(reply, s_nfc_ble.input, prefix_length + 10u);
       for (size_t index = 0u; index < 4u; ++index)
-        s_nfc_ble.reply[6u + index] = (uint8_t)(size >> (24u - index * 8u));
+        reply[6u + index] = (uint8_t)(size >> (24u - index * 8u));
       reply_length = size + 10u;
     }
   }
   alipay_nfc_payment_callback_t callbacks = s_nfc_callbacks;
   uint32_t mtu = s_nfc_mtu;
+  bool payment_failed = s_payment.result != H2_PAL_OK;
   h2_alipay_client_wipe(payload, payload_length + 1u);
-  h2_pal_mem_free(s_config.mem, payload);
+  h2_pal_mem_free(mem, payload);
   int unlocked = finish(H2_PAL_OK);
-  if (unlocked != H2_PAL_OK) return 99;
+  if (unlocked != H2_PAL_OK) result = 99;
   if (result == 0 && callbacks.ble_notify_data_handle != NULL) {
     uint8_t packet[100];
     size_t fragments = (reply_length + mtu - 3u) / (mtu - 2u);
@@ -1963,7 +1990,7 @@ int alipay_npay_ble_recv_data_handle(const uint8_t* data, uint32_t length) {
     for (size_t index = 0u; offset < reply_length; ++index) {
       size_t remaining = reply_length - offset;
       size_t size = remaining < mtu - 2u ? remaining : mtu - 2u;
-      memcpy(packet, s_nfc_ble.reply + offset, size);
+      memcpy(packet, reply + offset, size);
       packet[size] = (uint8_t)index;
       packet[size + 1u] = (uint8_t)fragments;
       (void)callbacks.ble_notify_data_handle(index == 0u, remaining <= mtu,
@@ -1971,11 +1998,14 @@ int alipay_npay_ble_recv_data_handle(const uint8_t* data, uint32_t length) {
       offset += size;
     }
     h2_alipay_client_wipe(packet, sizeof(packet));
-  } else if (result == 99 && s_payment.result != H2_PAL_OK) {
+  } else if (unlocked == H2_PAL_OK && result == 99 && payment_failed) {
     nfc_status(&callbacks, NFC_PAYMENT_STATUS_FAIL,
                NFC_PAYMENT_FAIL_ERROR_OTHER);
   }
-  h2_alipay_client_wipe(s_nfc_ble.reply, sizeof(s_nfc_ble.reply));
+  if (reply != NULL) {
+    h2_alipay_client_wipe(reply, NFC_BLE_FRAME_CAPACITY);
+    h2_pal_mem_free(mem, reply);
+  }
   return result;
 }
 
@@ -2145,7 +2175,6 @@ h2_pal_result_t h2_alipay_independent_release(void) {
     s_nfc_multi_arch = 0u;
     s_nfc_mtu = 20u;
     memset(s_nfc_debug_token, 0, sizeof(s_nfc_debug_token));
-    memset(s_sync_reply, 0, sizeof(s_sync_reply));
     s_transit = (h2_alipay_transit_t){.card_result = 99, .code_result = 99};
     return H2_PAL_OK;
   }
@@ -2155,6 +2184,11 @@ h2_pal_result_t h2_alipay_independent_release(void) {
   h2_alipay_md5_aes_keyset_close(s_nfc_keys);
   s_nfc_keys = NULL;
   h2_alipay_client_result_clear(&s_session);
+  if (s_sync_reply != NULL) {
+    h2_alipay_client_wipe(s_sync_reply, SYNC_REPLY_CAPACITY);
+    h2_pal_mem_free(s_config.mem, s_sync_reply);
+    s_sync_reply = NULL;
+  }
   memset(&s_config, 0, sizeof(s_config));
   memset(&s_binding, 0, sizeof(s_binding));
   memset(&s_payment, 0, sizeof(s_payment));
@@ -2162,7 +2196,6 @@ h2_pal_result_t h2_alipay_independent_release(void) {
   s_nfc_multi_arch = 0u;
   s_nfc_mtu = 20u;
   memset(s_nfc_debug_token, 0, sizeof(s_nfc_debug_token));
-  h2_alipay_client_wipe(s_sync_reply, sizeof(s_sync_reply));
   s_lock = NULL;
   s_sync = NULL;
   s_initialized = false;

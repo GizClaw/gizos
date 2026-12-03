@@ -1683,7 +1683,9 @@ static void tap_cipher_core_case(fixture_t* fixture, yyjson_val* root) {
   alipay_npay_set_ble_mtu_size(frame_mtu == 100u ? 101u : frame_mtu);
   size_t baseline = fixture->memory.live_blocks;
   assert(alipay_npay_ble_recv_data_handle(frame, 10u) == 0);
-  assert(frame_packet == 0u && fixture->memory.live_blocks == baseline);
+  assert(frame_packet == 0u && fixture->memory.live_blocks == baseline + 1u);
+  /* The assembler keeps the frame for protocol retries until the next tag. */
+  ++baseline;
   size_t processing_start = fixture->memory.calls;
   assert(alipay_npay_ble_recv_data_handle(frame + 10u,
                                           (uint32_t)payload_length) == 0);
