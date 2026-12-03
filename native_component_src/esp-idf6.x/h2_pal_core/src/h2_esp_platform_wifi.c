@@ -73,6 +73,8 @@ static size_t s_h2_esp_wifi_ap_client_count;
 #define H2_ESP_WIFI_EVENT_CONNECTED BIT0
 #define H2_ESP_WIFI_EVENT_DISCONNECTED BIT1
 #define H2_ESP_WIFI_EVENT_GOT_IP BIT2
+#define H2_ESP_WIFI_EVENT_IP4_GUARDED BIT3
+#define H2_ESP_WIFI_EVENT_IP4_GUARD_FAILED BIT4
 #define H2_ESP_WIFI_SAFE_STACK_DEPTH 4096u
 #define H2_ESP_WIFI_STA_RECONNECT_ATTEMPTS 5u
 
@@ -463,6 +465,7 @@ static int h2_esp_wifi_stop_driver_if_sta_idle(void) {
   }
 
   if (s_h2_esp_wifi_sta_netif != NULL) {
+    h2_esp_platform_unguard_ip4_output(s_h2_esp_wifi_sta_netif);
     esp_netif_destroy_default_wifi(s_h2_esp_wifi_sta_netif);
     s_h2_esp_wifi_sta_netif = NULL;
     s_h2_esp_wifi_sta_dns_handler_registered = 0;
@@ -490,6 +493,12 @@ static void h2_esp_wifi_refresh_ip(void) {
     return;
   h2_pal_wifi_sta_status_t status = s_h2_esp_wifi_association;
   h2_esp_wifi_ip_snapshot(s_h2_esp_wifi_sta_netif, &status);
+  if (h2_esp_platform_get_ip_mode() == H2_PAL_NET_IP_MODE_IPV6_ONLY) {
+    status.ip_valid = 0u;
+    status.ip.ip4 = 0u;
+    status.ip.gateway4 = 0u;
+    status.ip.netmask4 = 0u;
+  }
   status.state = H2_PAL_WIFI_STA_STATE_GOT_IP;
   const int ready = h2_pal_wifi_sta_status_has_ip(&status);
   const int changed =
@@ -517,6 +526,19 @@ static void h2_esp_wifi_address_timer_callback(void* user) {
   (void)user;
   /* The timer never mutates association state; the event loop owns it. */
   (void)esp_event_post(H2_ESP_WIFI_ADDRESS_EVENT, 0, NULL, 0u, 0u);
+}
+
+static void h2_esp_wifi_sta_started(void* arg, esp_event_base_t base,
+                                    int32_t id, void* event) {
+  (void)arg;
+  (void)base;
+  (void)id;
+  (void)event;
+  const h2_pal_result_t result =
+      h2_esp_platform_guard_ip4_output(s_h2_esp_wifi_sta_netif);
+  xEventGroupSetBits(s_h2_esp_wifi_events,
+                     result == H2_PAL_OK ? H2_ESP_WIFI_EVENT_IP4_GUARDED
+                                         : H2_ESP_WIFI_EVENT_IP4_GUARD_FAILED);
 }
 
 static void h2_esp_wifi_sta_connected_dns_handler(void* arg,
@@ -615,6 +637,7 @@ static void h2_esp_wifi_event_handler(void* arg, esp_event_base_t event_base,
     const ip_event_got_ip6_t* got = event_data;
     if (got != NULL && got->esp_netif == s_h2_esp_wifi_sta_netif)
       h2_esp_wifi_refresh_ip();
+    (void)h2_esp_platform_netif_reconcile_default();
     return;
   }
 #endif
@@ -809,6 +832,13 @@ int h2_esp_platform_wifi_ensure_started(void) {
     if (err != ESP_OK) {
       return h2_esp_wifi_map_error(err);
     }
+    if (h2_esp_platform_get_ip_mode() != H2_PAL_NET_IP_MODE_LEGACY) {
+      (void)esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_STA_START,
+                                         h2_esp_wifi_sta_started);
+      err = esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_START,
+                                       h2_esp_wifi_sta_started, NULL);
+      if (err != ESP_OK) return h2_esp_wifi_map_error(err);
+    }
     s_h2_esp_wifi_sta_dns_handler_registered = 1;
   }
 
@@ -868,11 +898,27 @@ int h2_esp_platform_wifi_ensure_started(void) {
     return h2_esp_wifi_map_error(err);
   }
 
+  const bool guarded =
+      h2_esp_platform_get_ip_mode() != H2_PAL_NET_IP_MODE_LEGACY;
+  const EventBits_t guard_bits =
+      H2_ESP_WIFI_EVENT_IP4_GUARDED | H2_ESP_WIFI_EVENT_IP4_GUARD_FAILED;
+  if (guarded) xEventGroupClearBits(s_h2_esp_wifi_events, guard_bits);
   err = esp_wifi_start();
   if (err != ESP_OK && err != ESP_ERR_WIFI_CONN) {
     return h2_esp_wifi_map_error(err);
   }
 
+  if (guarded) {
+    const EventBits_t bits =
+        xEventGroupWaitBits(s_h2_esp_wifi_events, guard_bits, pdFALSE, pdFALSE,
+                            pdMS_TO_TICKS(2000u));
+    if ((bits & H2_ESP_WIFI_EVENT_IP4_GUARDED) == 0u) {
+      (void)esp_wifi_stop();
+      return (bits & H2_ESP_WIFI_EVENT_IP4_GUARD_FAILED) != 0u
+                 ? H2_PAL_ERR_IO
+                 : H2_PAL_ERR_TIMEOUT;
+    }
+  }
   s_h2_esp_wifi_started = 1;
   return H2_PAL_OK;
 }
@@ -1030,6 +1076,12 @@ static int h2_esp_wifi_sta_get_status(h2_pal_wifi_sta_t* sta,
   if (err == ESP_OK) {
     h2_esp_wifi_status_from_ap(out_status, &ap_info);
     h2_esp_wifi_ip_snapshot(s_h2_esp_wifi_sta_netif, out_status);
+    if (h2_esp_platform_get_ip_mode() == H2_PAL_NET_IP_MODE_IPV6_ONLY) {
+      out_status->ip_valid = 0u;
+      out_status->ip.ip4 = 0u;
+      out_status->ip.gateway4 = 0u;
+      out_status->ip.netmask4 = 0u;
+    }
     out_status->state = H2_PAL_WIFI_STA_STATE_GOT_IP;
     if (!h2_pal_wifi_sta_status_has_ip(out_status))
       out_status->state = H2_PAL_WIFI_STA_STATE_CONNECTED;

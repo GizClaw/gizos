@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 
 #include "esp_netif.h"
+#include "esp_netif_net_stack.h"
 #include "esp_log.h"
 #include "esp_crt_bundle.h"
 #include "h2_esp_platform_net_tls_verify.h"
@@ -83,6 +84,102 @@ static StaticSemaphore_t s_esp_tls_mutex_storage;
 static esp_net_tls_sync_t* s_esp_tls_sync;
 static esp_net_tls_socket_t* s_esp_tls_sockets;
 static size_t s_esp_resolver_count;
+
+#if LWIP_IPV4
+/* Entries and output callbacks are owned by the TCP/IP thread. A gate also
+ * covers IPv4 traffic created directly by SDK clients and existing sockets. */
+static struct {
+  struct netif* netif;
+  netif_output_fn output;
+} s_ip4_gates[4];
+
+static err_t guarded_ip4_output(struct netif* netif, struct pbuf* packet,
+                                const ip4_addr_t* dest) {
+  if (h2_esp_platform_get_ip_mode() == H2_PAL_NET_IP_MODE_IPV6_ONLY)
+    return ERR_RTE;
+  for (size_t i = 0u; i < sizeof(s_ip4_gates) / sizeof(s_ip4_gates[0]); ++i) {
+    if (s_ip4_gates[i].netif == netif)
+      return s_ip4_gates[i].output(netif, packet, dest);
+  }
+  return ERR_IF;
+}
+
+static esp_err_t update_ip4_gate(void* user, bool install) {
+  struct netif* netif = esp_netif_get_netif_impl(user);
+  if (netif == NULL || (install && netif->output == NULL))
+    return ESP_ERR_INVALID_STATE;
+  size_t free_slot = sizeof(s_ip4_gates) / sizeof(s_ip4_gates[0]);
+  for (size_t i = 0u; i < sizeof(s_ip4_gates) / sizeof(s_ip4_gates[0]); ++i) {
+    if (s_ip4_gates[i].netif == netif) {
+      if (!install) {
+        if (netif->output == guarded_ip4_output)
+          netif->output = s_ip4_gates[i].output;
+        memset(&s_ip4_gates[i], 0, sizeof(s_ip4_gates[i]));
+      } else if (netif->output != guarded_ip4_output) {
+        s_ip4_gates[i].output = netif->output;
+        netif->output = guarded_ip4_output;
+      }
+      return ESP_OK;
+    }
+    if (s_ip4_gates[i].netif == NULL &&
+        free_slot == sizeof(s_ip4_gates) / sizeof(s_ip4_gates[0]))
+      free_slot = i;
+  }
+  if (!install) return ESP_OK;
+  if (free_slot == sizeof(s_ip4_gates) / sizeof(s_ip4_gates[0]))
+    return ESP_ERR_NO_MEM;
+  s_ip4_gates[free_slot].netif = netif;
+  s_ip4_gates[free_slot].output = netif->output;
+  netif->output = guarded_ip4_output;
+  return ESP_OK;
+}
+
+static esp_err_t install_ip4_gate(void* netif) {
+  return update_ip4_gate(netif, true);
+}
+static esp_err_t remove_ip4_gate(void* netif) {
+  return update_ip4_gate(netif, false);
+}
+#endif
+
+h2_pal_result_t h2_esp_platform_guard_ip4_output(void* netif) {
+  if (h2_esp_platform_get_ip_mode() == H2_PAL_NET_IP_MODE_LEGACY)
+    return H2_PAL_OK;
+  if (netif == NULL) return H2_PAL_ERR_INVALID_ARG;
+#if LWIP_IPV4
+  return esp_netif_tcpip_exec(install_ip4_gate, netif) == ESP_OK
+             ? H2_PAL_OK
+             : H2_PAL_ERR_IO;
+#else
+  return H2_PAL_OK;
+#endif
+}
+
+void h2_esp_platform_unguard_ip4_output(void* netif) {
+#if LWIP_IPV4
+  if (h2_esp_platform_get_ip_mode() != H2_PAL_NET_IP_MODE_LEGACY &&
+      netif != NULL)
+    (void)esp_netif_tcpip_exec(remove_ip4_gate, netif);
+#else
+  (void)netif;
+#endif
+}
+
+static h2_pal_net_ip_mode_t esp_net_get_ip_mode(void* user) {
+  (void)user;
+  return h2_esp_platform_get_ip_mode();
+}
+
+static h2_pal_result_t esp_net_set_ip_mode(void* user,
+                                           h2_pal_net_ip_mode_t mode) {
+  (void)user;
+  return h2_esp_platform_set_ip_mode(mode);
+}
+
+static bool ip4_blocked(h2_pal_net_family_t family) {
+  return family == H2_PAL_NET_FAMILY_IPV4 &&
+         h2_esp_platform_get_ip_mode() == H2_PAL_NET_IP_MODE_IPV6_ONLY;
+}
 
 static uint64_t esp_net_now_ms(void);
 static uint32_t esp_net_timeout_remaining_ms(uint64_t deadline_ms);
@@ -542,6 +639,11 @@ static h2_pal_result_t esp_net_resolve_all(void* user, const char* host,
     return H2_PAL_ERR_INVALID_ARG;
   }
   memset(out_addrs, 0, sizeof(*out_addrs));
+  const h2_pal_net_ip_mode_t mode = h2_esp_platform_get_ip_mode();
+  if (mode == H2_PAL_NET_IP_MODE_IPV6_ONLY) {
+    if (family == H2_PAL_NET_FAMILY_IPV4) return H2_PAL_ERR_NOT_FOUND;
+    family = H2_PAL_NET_FAMILY_IPV6;
+  }
   if (net_has_reserved_suffix(host, "invalid")) return H2_PAL_ERR_NOT_FOUND;
   if (net_has_reserved_suffix(host, "localhost")) {
 #if LWIP_IPV6
@@ -599,8 +701,10 @@ static h2_pal_result_t esp_net_resolve_all(void* user, const char* host,
     out_addrs->count = 1u;
     return H2_PAL_OK;
   }
-  const h2_pal_net_family_t families[] = {H2_PAL_NET_FAMILY_IPV6,
-                                          H2_PAL_NET_FAMILY_IPV4};
+  const bool ipv4_first = mode == H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST;
+  const h2_pal_net_family_t families[] = {
+      ipv4_first ? H2_PAL_NET_FAMILY_IPV4 : H2_PAL_NET_FAMILY_IPV6,
+      ipv4_first ? H2_PAL_NET_FAMILY_IPV6 : H2_PAL_NET_FAMILY_IPV4};
   h2_pal_result_t failure = H2_PAL_ERR_NOT_FOUND;
   for (size_t query = 0u; query < 2u; ++query) {
     if (family != H2_PAL_NET_FAMILY_ANY && family != families[query]) {
@@ -959,6 +1063,11 @@ static esp_err_t esp_net_get_host_addr_in_tcpip(void* user) {
     return ESP_OK;
   }
 
+  if ((context->iface_prefix == NULL || context->iface_prefix[0] == '\0') &&
+      h2_esp_platform_get_ip_mode() != H2_PAL_NET_IP_MODE_LEGACY) {
+    context->result = H2_PAL_ERR_UNAVAILABLE;
+    return ESP_OK;
+  }
   esp_netif_t* netif = NULL;
   while ((netif = esp_netif_next_unsafe(netif)) != NULL) {
     if (netif != default_netif &&
@@ -980,6 +1089,7 @@ static int esp_net_get_host_addr_family(void* user, const char* iface_prefix,
     return H2_PAL_ERR_INVALID_ARG;
   }
   memset(out_addr, 0, sizeof(*out_addr));
+  if (ip4_blocked(family)) return H2_PAL_ERR_UNAVAILABLE;
   esp_net_host_addr_context_t context = {
       .iface_prefix = iface_prefix,
       .family = family,
@@ -1002,6 +1112,7 @@ static int esp_net_get_host_addr(void* user, const char* iface_prefix,
 }
 
 static int esp_net_open_socket(h2_pal_net_family_t family, int type) {
+  if (ip4_blocked(family)) return H2_PAL_ERR_UNAVAILABLE;
   if (family_to_lwip(family) < 0) {
     return H2_PAL_ERR_INVALID_ARG;
   }
@@ -1165,6 +1276,7 @@ static int esp_net_udp_sendto(void* user, h2_pal_net_socket_t socket_fd,
                               const h2_pal_net_addr_t* addr,
                               const uint8_t* data, size_t len) {
   (void)user;
+  if (addr != NULL && ip4_blocked(addr->family)) return H2_PAL_ERR_UNAVAILABLE;
   if (socket_fd < 0 || addr == NULL || (data == NULL && len != 0u)) {
     return H2_PAL_ERR_INVALID_ARG;
   }
@@ -1266,6 +1378,7 @@ static h2_pal_result_t esp_net_tcp_connect(void* user,
                                            const h2_pal_net_addr_t* addr,
                                            uint32_t timeout_ms) {
   (void)user;
+  if (addr != NULL && ip4_blocked(addr->family)) return H2_PAL_ERR_UNAVAILABLE;
   if (socket_fd < 0 || addr == NULL) {
     return H2_PAL_ERR_INVALID_ARG;
   }
@@ -1779,6 +1892,7 @@ static h2_pal_result_t esp_net_icmp_echo(
     void* user, const h2_pal_net_addr_t* addr, const h2_pal_net_bind_t* bind,
     uint32_t timeout_ms, h2_pal_net_icmp_echo_result_t* out_result) {
   (void)user;
+  if (addr != NULL && ip4_blocked(addr->family)) return H2_PAL_ERR_UNAVAILABLE;
   if (addr == NULL || addr->family != H2_PAL_NET_FAMILY_IPV4 ||
       timeout_ms == 0u || out_result == NULL) {
     return H2_PAL_ERR_INVALID_ARG;
@@ -1844,6 +1958,8 @@ static h2_pal_result_t esp_net_icmp_echo(
 const h2_pal_net_api_t* h2_esp_platform_net_api(void) {
   esp_net_tls_init();
   static const h2_pal_net_vtable_t vtable = {
+      .get_ip_mode = esp_net_get_ip_mode,
+      .set_ip_mode = esp_net_set_ip_mode,
       .resolve_all = esp_net_resolve_all,
       .resolve_start_family = esp_net_resolve_start_family,
       .resolve_poll_all = esp_net_resolve_poll_all,

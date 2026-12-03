@@ -47,6 +47,32 @@ static int s_default_valid;
 static esp_netif_t* s_dns_netif;
 static ip_addr_t s_dns_servers[DNS_MAX_SERVERS];
 static int s_dns_servers_known;
+static h2_pal_net_ip_mode_t s_ip_mode;
+
+h2_pal_net_ip_mode_t h2_esp_platform_get_ip_mode(void) {
+  portENTER_CRITICAL(&s_netif_lock);
+  const h2_pal_net_ip_mode_t mode = s_ip_mode;
+  portEXIT_CRITICAL(&s_netif_lock);
+  return mode;
+}
+
+static void store_ip_mode(h2_pal_net_ip_mode_t mode) {
+  portENTER_CRITICAL(&s_netif_lock);
+  s_ip_mode = mode;
+  portEXIT_CRITICAL(&s_netif_lock);
+}
+
+h2_pal_result_t h2_esp_platform_enable_ip_mode(void) {
+#if LWIP_IPV4 && LWIP_IPV6 && CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF
+  const h2_pal_result_t rc = h2_esp_platform_netif_init_once();
+  if (rc == H2_PAL_OK &&
+      h2_esp_platform_get_ip_mode() == H2_PAL_NET_IP_MODE_LEGACY)
+    store_ip_mode(H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST);
+  return rc;
+#else
+  return H2_PAL_ERR_UNSUPPORTED;
+#endif
+}
 
 static esp_err_t reset_dns_in_tcpip(void* ctx) {
   (void)ctx;
@@ -148,7 +174,8 @@ static h2_pal_result_t netif_status(esp_netif_t* netif,
   }
   esp_netif_ip_info_t ip;
   memset(&ip, 0, sizeof(ip));
-  if (esp_netif_get_ip_info(netif, &ip) == ESP_OK && ip.ip.addr != 0u) {
+  if (h2_esp_platform_get_ip_mode() != H2_PAL_NET_IP_MODE_IPV6_ONLY &&
+      esp_netif_get_ip_info(netif, &ip) == ESP_OK && ip.ip.addr != 0u) {
     set_ipv4(&out_status->ipv4, ip.ip.addr);
     set_ipv4(&out_status->netmask4, ip.netmask.addr);
     set_ipv4(&out_status->gateway4, ip.gw.addr);
@@ -466,7 +493,15 @@ static esp_err_t sync_default_dns_in_tcpip(void* ctx) {
   }
 #endif
   sync->netif_changed = netif != s_dns_netif;
+  const bool ipv6_only =
+      h2_esp_platform_get_ip_mode() == H2_PAL_NET_IP_MODE_IPV6_ONLY;
   for (u8_t i = 0u; i < DNS_MAX_SERVERS; ++i) {
+#if LWIP_IPV4 && LWIP_IPV6
+    if (ipv6_only && !IP_IS_V6(&sync->servers[i]))
+      memset(&sync->servers[i], 0, sizeof(sync->servers[i]));
+#else
+    (void)ipv6_only;
+#endif
     if (!ip_addr_cmp(dns_getserver(i), &sync->servers[i])) {
       dns_setserver(i, &sync->servers[i]);
       sync->servers_changed = 1;
@@ -487,6 +522,31 @@ static esp_err_t sync_default_dns_in_tcpip(void* ctx) {
   s_dns_netif = netif;
   s_dns_servers_known = 1;
   return ESP_OK;
+}
+
+static esp_err_t select_ip_mode_in_tcpip(void* user) {
+  const h2_pal_net_ip_mode_t mode = *(h2_pal_net_ip_mode_t*)user;
+  const h2_pal_net_ip_mode_t previous = h2_esp_platform_get_ip_mode();
+  store_ip_mode(mode);
+  h2_esp_dns_sync_t sync = {0};
+  (void)sync_default_dns_in_tcpip(&sync);
+  if (sync.read.result != H2_PAL_OK || sync.dns_result != ESP_OK) {
+    store_ip_mode(previous);
+    return ESP_FAIL;
+  }
+  if (!sync.netif_changed && !sync.servers_changed) dns_clear_cache();
+  return ESP_OK;
+}
+
+h2_pal_result_t h2_esp_platform_set_ip_mode(h2_pal_net_ip_mode_t mode) {
+  if (mode != H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST &&
+      mode != H2_PAL_NET_IP_MODE_IPV6_ONLY)
+    return H2_PAL_ERR_INVALID_ARG;
+  if (h2_esp_platform_get_ip_mode() == H2_PAL_NET_IP_MODE_LEGACY)
+    return H2_PAL_ERR_UNSUPPORTED;
+  return esp_netif_tcpip_exec(select_ip_mode_in_tcpip, &mode) == ESP_OK
+             ? H2_PAL_OK
+             : H2_PAL_ERR_IO;
 }
 
 h2_pal_result_t h2_esp_platform_netif_monitor_init(void) {

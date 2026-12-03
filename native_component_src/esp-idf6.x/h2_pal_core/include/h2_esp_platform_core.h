@@ -122,6 +122,13 @@ h2_pal_result_t h2_esp_platform_data_partition_subtype(const char* label,
                                                        uint8_t* out_subtype);
 const h2_pal_sync_api_t* h2_esp_platform_sync_api(void);
 const h2_pal_net_api_t* h2_esp_platform_net_api(void);
+/** Called by an opting-in target before Wi-Fi or PPP starts. */
+h2_pal_result_t h2_esp_platform_enable_ip_mode(void);
+h2_pal_net_ip_mode_t h2_esp_platform_get_ip_mode(void);
+h2_pal_result_t h2_esp_platform_set_ip_mode(h2_pal_net_ip_mode_t mode);
+/** Apply/remove an IPv4 egress gate on an initialized SDK network interface. */
+h2_pal_result_t h2_esp_platform_guard_ip4_output(void* netif_handle);
+void h2_esp_platform_unguard_ip4_output(void* netif_handle);
 const h2_pal_netif_api_t* h2_esp_platform_netif_api(void);
 h2_pal_result_t h2_esp_platform_netif_init_once(void);
 void h2_esp_platform_netif_register(void* netif_handle,

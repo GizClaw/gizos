@@ -5,6 +5,7 @@
 #include "os/h2_pal_log.h"
 #include "os/h2_pal_mem.h"
 #include "net/h2_pal_net.h"
+#include "net/h2_pal_netif.h"
 #include "os/h2_pal_time.h"
 
 #include <stddef.h>
@@ -43,6 +44,10 @@ typedef struct h2_corehttp_config {
   /** Finite connection default; zero selects 15000 ms, independently of total.
    */
   uint32_t default_connect_timeout_ms;
+  /** Optional borrowed interface API used to bind policy-aware requests to
+   * the selected default interface. Explicit request interfaces take
+   * precedence. */
+  const h2_pal_netif_api_t* netif;
 } h2_corehttp_config_t;
 
 /**

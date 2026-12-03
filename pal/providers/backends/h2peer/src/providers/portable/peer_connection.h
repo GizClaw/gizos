@@ -10,6 +10,7 @@
 
 #include "net/h2_pal_dtls.h"
 #include "net/h2_pal_net.h"
+#include "net/h2_pal_netif.h"
 #include "net/h2_pal_sctp.h"
 #include "os/h2_pal_crypto.h"
 #include "os/h2_pal_log.h"
@@ -86,6 +87,7 @@ typedef struct PeerConfiguration {
   const h2_pal_crypto_api_t* crypto;
   const h2_pal_dtls_api_t* dtls;
   const h2_pal_sctp_api_t* sctp;
+  const h2_pal_netif_api_t* netif;
 
   IceServer ice_servers[5];
 

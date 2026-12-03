@@ -45,7 +45,43 @@ static void failed(void* user, h2_pal_result_t error) {
   assert(error != H2_PAL_OK && error != H2_PAL_ERR_BUSY);
   cuts++;
 }
+typedef struct {
+  uint32_t remaining_ms;
+  size_t attempts;
+  size_t preparations;
+  h2_pal_result_t first;
+  h2_pal_result_t second;
+} dial_fixture_t;
+static uint32_t remaining(void* user) {
+  return ((dial_fixture_t*)user)->remaining_ms;
+}
+static h2_pal_result_t dial(void* user, uint32_t timeout_ms) {
+  dial_fixture_t* fixture = user;
+  assert(timeout_ms <= fixture->remaining_ms);
+  return fixture->attempts++ == 0u ? fixture->first : fixture->second;
+}
+static h2_pal_result_t fallback(void* user) {
+  dial_fixture_t* fixture = user;
+  fixture->preparations++;
+  fixture->remaining_ms -= 1000u;
+  return H2_PAL_OK;
+}
+static void test_dial_fallback(void) {
+  const h2_board_modem_dial_ops_t ops = {remaining, dial, fallback};
+  dial_fixture_t fixture = {.remaining_ms = 9000u, .first = H2_PAL_OK};
+  assert(h2_board_modem_dial_run(&ops, &fixture, true) == H2_PAL_OK);
+  assert(fixture.attempts == 1u && fixture.preparations == 0u);
+  fixture = (dial_fixture_t){
+      .remaining_ms = 9000u, .first = H2_PAL_ERR_IO, .second = H2_PAL_ERR_IO};
+  assert(h2_board_modem_dial_run(&ops, &fixture, true) == H2_PAL_ERR_IO);
+  assert(fixture.attempts == 2u && fixture.preparations == 1u);
+  fixture = (dial_fixture_t){.remaining_ms = 9000u, .first = H2_PAL_ERR_IO};
+  assert(h2_board_modem_dial_run(&ops, &fixture, false) == H2_PAL_ERR_IO);
+  assert(fixture.attempts == 1u && fixture.preparations == 0u);
+}
+
 int main(void) {
+  test_dial_fallback();
   const h2_board_modem_lifecycle_ops_t ops = {open_run, close_run, failed};
   /* Both first open and retry receive the same complete default budget before
    * deadline creation and operation-lock admission in the production adapter.

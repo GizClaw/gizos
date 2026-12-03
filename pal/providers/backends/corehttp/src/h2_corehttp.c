@@ -137,8 +137,9 @@ static h2_pal_result_t validate_request(const h2_pal_http_request_t* request) {
   return H2_PAL_OK;
 }
 
-static h2_pal_result_t remaining_connect_ms(h2_corehttp_exchange_t* exchange,
-                                            bool slice, uint32_t* out_ms) {
+static h2_pal_result_t remaining_until_ms(h2_corehttp_exchange_t* exchange,
+                                          uint64_t deadline, bool slice,
+                                          uint32_t* out_ms) {
   if (h2_pal_http_request_is_canceled(exchange->request)) {
     return H2_PAL_ERR_CLOSED;
   }
@@ -148,10 +149,10 @@ static h2_pal_result_t remaining_connect_ms(h2_corehttp_exchange_t* exchange,
   if (rc != H2_PAL_OK) {
     return rc;
   }
-  if (h2_pal_time_deadline_expired(now_ms, exchange->connect_deadline_ms)) {
+  if (h2_pal_time_deadline_expired(now_ms, deadline)) {
     return H2_PAL_ERR_TIMEOUT;
   }
-  uint64_t remaining = exchange->connect_deadline_ms - now_ms;
+  uint64_t remaining = deadline - now_ms;
   if (remaining > UINT32_MAX) {
     remaining = UINT32_MAX;
   }
@@ -198,6 +199,143 @@ static uint64_t trace_phase(h2_corehttp_exchange_t* exchange, const char* phase,
 #define H2_COREHTTP_TRACE_PHASE(exchange, phase, rc) ((void)0)
 #endif
 
+static h2_pal_result_t resolve_transport(h2_corehttp_exchange_t* exchange,
+                                         const char* host,
+                                         h2_pal_net_family_t family,
+                                         h2_pal_net_addr_list_t* addresses) {
+  const h2_pal_net_api_t* net = exchange->provider->config.net;
+  exchange->stage = "dns";
+  h2_pal_net_resolver_t* resolver = NULL;
+  h2_pal_result_t rc =
+      h2_pal_net_resolve_start_family(net, host, family, &resolver);
+  bool multiple = rc != H2_PAL_ERR_UNSUPPORTED;
+  if (!multiple) {
+    rc = h2_pal_net_resolve_start(net, host, &resolver);
+  }
+  if (rc != H2_PAL_OK) {
+    return rc;
+  }
+  for (;;) {
+    uint32_t timeout_ms = 0u;
+    rc = remaining_until_ms(exchange, exchange->connect_deadline_ms, true,
+                            &timeout_ms);
+    if (rc != H2_PAL_OK) {
+      break;
+    }
+    if (multiple) {
+      rc = h2_pal_net_resolve_poll_all(net, resolver, addresses, timeout_ms);
+    } else {
+      rc = h2_pal_net_resolve_poll(net, resolver, &addresses->addrs[0],
+                                   timeout_ms);
+      addresses->count = rc == H2_PAL_OK ? 1u : 0u;
+    }
+    if (rc != H2_PAL_ERR_TIMEOUT && rc != H2_PAL_ERR_WOULD_BLOCK) {
+      break;
+    }
+  }
+  h2_pal_net_resolve_close(net, resolver);
+  return rc;
+}
+
+/* Start both DNS queries independently. A dropped query must not hold a
+ * usable answer until the TCP/TLS connection deadline. */
+static h2_pal_result_t resolve_dual_stack(h2_corehttp_exchange_t* exchange,
+                                          const char* host,
+                                          h2_pal_net_addr_list_t* addresses,
+                                          bool* retry_ipv6) {
+  const h2_pal_net_api_t* net = exchange->provider->config.net;
+  const h2_pal_net_family_t families[] = {H2_PAL_NET_FAMILY_IPV4,
+                                          H2_PAL_NET_FAMILY_IPV6};
+  h2_pal_net_resolver_t* queries[2] = {NULL, NULL};
+  h2_pal_net_addr_list_t answers[2] = {0};
+  h2_pal_result_t rc = H2_PAL_ERR_NOT_FOUND;
+  uint64_t deadline = exchange->connect_deadline_ms;
+  bool first_answer = true;
+  for (size_t i = 0; i < 2u; ++i) {
+    h2_pal_result_t start =
+        h2_pal_net_resolve_start_family(net, host, families[i], &queries[i]);
+    if (start != H2_PAL_OK) rc = start;
+  }
+  while (queries[0] != NULL || queries[1] != NULL) {
+    uint32_t wait_ms = 0u;
+    rc = remaining_until_ms(exchange, deadline, true, &wait_ms);
+    if (rc != H2_PAL_OK) break;
+    for (size_t i = 0; i < 2u; ++i) {
+      if (queries[i] == NULL) continue;
+      /* Sample A first, then wait briefly on the other pending query. */
+      uint32_t poll_ms = i == 0u && queries[1] != NULL ? 0u : wait_ms;
+      if (poll_ms > 25u) poll_ms = 25u;
+      rc = h2_pal_net_resolve_poll_all(net, queries[i], &answers[i], poll_ms);
+      if (rc == H2_PAL_ERR_TIMEOUT || rc == H2_PAL_ERR_WOULD_BLOCK) continue;
+      h2_pal_net_resolve_close(net, queries[i]);
+      queries[i] = NULL;
+      if (rc != H2_PAL_OK || answers[i].count > H2_PAL_NET_ADDR_MAX) {
+        answers[i].count = 0u;
+        continue;
+      }
+      if (first_answer && answers[i].count != 0u) {
+        first_answer = false;
+        uint64_t now = 0u;
+        rc =
+            h2_pal_time_get_monotonic_ms(exchange->provider->config.time, &now);
+        if (rc != H2_PAL_OK) {
+          deadline = 0u;
+          break;
+        }
+        /* Leave connection budget after DNS even when a family stalls. */
+        uint64_t grace = (deadline > now ? deadline - now : 0u) / 4u;
+        if (grace > 100u) grace = 100u;
+        deadline = h2_pal_time_deadline_ms(now, (uint32_t)grace);
+      }
+    }
+  }
+  *retry_ipv6 = queries[1] != NULL;
+  for (size_t i = 0; i < 2u; ++i) {
+    if (queries[i] != NULL) h2_pal_net_resolve_close(net, queries[i]);
+    for (size_t j = 0; j < answers[i].count; ++j) {
+      if (answers[i].addrs[j].family != families[i]) continue;
+      if (addresses->count == H2_PAL_NET_ADDR_MAX) {
+        addresses->truncated = 1u;
+        if (i == 1u && addresses->addrs[addresses->count - 1u].family !=
+                           H2_PAL_NET_FAMILY_IPV6)
+          addresses->addrs[addresses->count - 1u] = answers[i].addrs[j];
+        break;
+      }
+      addresses->addrs[addresses->count++] = answers[i].addrs[j];
+    }
+    addresses->truncated |= answers[i].truncated;
+  }
+  if (h2_pal_http_request_is_canceled(exchange->request))
+    return H2_PAL_ERR_CLOSED;
+  return addresses->count != 0u ? H2_PAL_OK
+         : rc != H2_PAL_OK      ? rc
+                                : H2_PAL_ERR_NOT_FOUND;
+}
+
+static h2_pal_result_t wrap_transport(h2_corehttp_exchange_t* exchange,
+                                      const h2_corehttp_url_t* url,
+                                      uint64_t deadline) {
+  uint32_t timeout_ms = 0u;
+  h2_pal_result_t rc =
+      remaining_until_ms(exchange, deadline, false, &timeout_ms);
+  if (rc != H2_PAL_OK || !url->secure) return rc;
+  exchange->stage = "tls_wrap";
+  h2_pal_net_tls_config_t tls = {
+      .server_name = url->host,
+      .alpn = "http/1.1",
+      .root_ca_pem = exchange->provider->config.root_ca_pem,
+      .root_ca_pem_len = exchange->provider->config.root_ca_pem_len,
+      .verify = exchange->provider->config.tls_verify,
+  };
+  h2_pal_net_socket_t tls_socket = -1;
+  rc = h2_pal_net_tls_wrap(exchange->provider->config.net, exchange->socket,
+                           &tls, timeout_ms, &tls_socket);
+  if (rc != H2_PAL_OK) return rc;
+  exchange->socket = tls_socket;
+  /* Native setup/crypto may finish after the connection deadline. */
+  return remaining_until_ms(exchange, deadline, false, &timeout_ms);
+}
+
 static h2_pal_result_t open_transport(h2_corehttp_exchange_t* exchange,
                                       const h2_corehttp_url_t* url) {
   H2_COREHTTP_TRACE_BEGIN(exchange);
@@ -222,6 +360,27 @@ static h2_pal_result_t open_transport(h2_corehttp_exchange_t* exchange,
                                        H2_PAL_ERR_UNAVAILABLE};
   bool explicit_interface = exchange->request->interface_name != NULL &&
                             exchange->request->interface_name[0] != '\0';
+  const h2_pal_net_ip_mode_t mode = h2_pal_net_get_ip_mode(net);
+  const bool dual = mode == H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST;
+  const bool strict = mode == H2_PAL_NET_IP_MODE_IPV6_ONLY;
+  h2_pal_netif_status_t selected = {0};
+  const h2_pal_netif_api_t* netif =
+      dual || strict ? exchange->provider->config.netif : NULL;
+  if (!explicit_interface && netif != NULL) {
+    exchange->stage = "bind";
+    rc = h2_pal_netif_get_status(netif, NULL, &selected);
+    if (rc != H2_PAL_OK) return rc;
+    if (!h2_pal_netif_status_is_usable(&selected))
+      return H2_PAL_ERR_UNAVAILABLE;
+    if (selected.ipv4.family == H2_PAL_NET_FAMILY_IPV4) {
+      sources[0] = selected.ipv4;
+      source_results[0] = H2_PAL_OK;
+    }
+    if (selected.ipv6.family == H2_PAL_NET_FAMILY_IPV6) {
+      sources[1] = selected.ipv6;
+      source_results[1] = H2_PAL_OK;
+    }
+  }
   if (explicit_interface) {
     exchange->stage = "bind";
     if (net->vtable != NULL && net->vtable->get_host_addr_family != NULL) {
@@ -251,51 +410,62 @@ static h2_pal_result_t open_transport(h2_corehttp_exchange_t* exchange,
       return source_results[0];
   }
   h2_pal_net_addr_list_t addresses = {0};
+  h2_pal_net_family_t family = H2_PAL_NET_FAMILY_ANY;
+  const bool bind_default = !explicit_interface && netif != NULL;
+  if (dual && (explicit_interface || bind_default)) {
+    if (source_results[0] != H2_PAL_OK) family = H2_PAL_NET_FAMILY_IPV6;
+    if (source_results[1] != H2_PAL_OK ||
+        (source_results[0] == H2_PAL_OK && sources[1].scope_id != 0u &&
+         strchr(url->host, ':') == NULL))
+      family = H2_PAL_NET_FAMILY_IPV4;
+  }
+  if (strict) family = H2_PAL_NET_FAMILY_IPV6;
   exchange->stage = "dns";
-  h2_pal_net_resolver_t* resolver = NULL;
-  rc = h2_pal_net_resolve_start_family(net, url->host, H2_PAL_NET_FAMILY_ANY,
-                                       &resolver);
-  bool multiple = rc != H2_PAL_ERR_UNSUPPORTED;
-  if (!multiple) {
-    rc = h2_pal_net_resolve_start(net, url->host, &resolver);
+  bool retry_ipv6 = false;
+  if (dual && family == H2_PAL_NET_FAMILY_ANY &&
+      net->vtable->resolve_start_family != NULL &&
+      net->vtable->resolve_poll_all != NULL) {
+    rc = resolve_dual_stack(exchange, url->host, &addresses, &retry_ipv6);
+  } else {
+    rc = resolve_transport(exchange, url->host, family, &addresses);
   }
-  if (rc != H2_PAL_OK) {
-    return rc;
-  }
-  for (;;) {
-    uint32_t timeout_ms = 0u;
-    rc = remaining_connect_ms(exchange, true, &timeout_ms);
-    if (rc != H2_PAL_OK) {
-      break;
-    }
-    if (multiple) {
-      rc = h2_pal_net_resolve_poll_all(net, resolver, &addresses, timeout_ms);
-    } else {
-      rc = h2_pal_net_resolve_poll(net, resolver, &addresses.addrs[0],
-                                   timeout_ms);
-      addresses.count = rc == H2_PAL_OK ? 1u : 0u;
-    }
-    if (rc != H2_PAL_ERR_TIMEOUT && rc != H2_PAL_ERR_WOULD_BLOCK) {
-      break;
-    }
-  }
-  h2_pal_net_resolve_close(net, resolver);
   H2_COREHTTP_TRACE_PHASE(exchange, "dns", rc);
-  if (rc != H2_PAL_OK) {
-    return rc;
-  }
+  if (rc != H2_PAL_OK) return rc;
   if (addresses.count == 0u || addresses.count > H2_PAL_NET_ADDR_MAX) {
     return H2_PAL_ERR_FORMAT;
   }
-  for (size_t candidate = 0u; candidate < addresses.count; ++candidate) {
+  bool ipv6 = false;
+  for (size_t i = 0; i < addresses.count; ++i) {
+    ipv6 |= addresses.addrs[i].family == H2_PAL_NET_FAMILY_IPV6;
+  }
+  uint64_t ipv4_deadline = 0u;
+  for (size_t candidate = 0u;; ++candidate) {
+    if (candidate == addresses.count) {
+      if (!retry_ipv6) break;
+      retry_ipv6 = false;
+      exchange->stage = "dns";
+      memset(&addresses, 0, sizeof(addresses));
+      rc = resolve_transport(exchange, url->host, H2_PAL_NET_FAMILY_IPV6,
+                             &addresses);
+      if (rc != H2_PAL_OK) break;
+      if (addresses.count == 0u || addresses.count > H2_PAL_NET_ADDR_MAX)
+        return H2_PAL_ERR_FORMAT;
+      candidate = 0u;
+    }
     h2_pal_net_addr_t remote = addresses.addrs[candidate];
+    if (strict && remote.family != H2_PAL_NET_FAMILY_IPV6) {
+      rc = H2_PAL_ERR_NOT_FOUND;
+      continue;
+    }
     remote.port = url->port;
     h2_pal_net_bind_t bind = {0};
     h2_pal_net_bind_t* bind_ptr = NULL;
-    if (explicit_interface) {
+    if (explicit_interface || bind_default) {
       exchange->stage = "bind";
       size_t index = remote.family == H2_PAL_NET_FAMILY_IPV6 ? 1u : 0u;
-      bind.type = H2_PAL_NET_BIND_SOURCE_ADDR;
+      bind.type =
+          bind_default ? H2_PAL_NET_BIND_NETIF : H2_PAL_NET_BIND_SOURCE_ADDR;
+      bind.netif = bind_default ? &selected.ref : NULL;
       rc = source_results[index];
       if (rc != H2_PAL_OK) {
         continue;
@@ -310,13 +480,34 @@ static h2_pal_result_t open_transport(h2_corehttp_exchange_t* exchange,
     if (rc != H2_PAL_OK) {
       return rc;
     }
-    /* All address candidates share the DNS + TCP + TLS connection deadline.
-     * Only a terminal failure permits fallback; TIMEOUT/WOULD_BLOCK keep
-     * this socket alive without resetting the connection budget. */
+    /* Reserve a single IPv4 window across all A answers and TLS. */
     if (started >= exchange->connect_deadline_ms) {
       return H2_PAL_ERR_TIMEOUT;
     }
     uint64_t candidate_deadline = exchange->connect_deadline_ms;
+    if (dual && (ipv6 || retry_ipv6) &&
+        remote.family == H2_PAL_NET_FAMILY_IPV4) {
+      if (ipv4_deadline == 0u) {
+        uint64_t window = (candidate_deadline - started) / 2u;
+        if (window > 750u) window = 750u;
+        ipv4_deadline = h2_pal_time_deadline_ms(started, (uint32_t)window);
+      }
+      candidate_deadline = ipv4_deadline;
+      if (started >= candidate_deadline) {
+        rc = H2_PAL_ERR_TIMEOUT;
+        continue;
+      }
+    }
+    if (bind_ptr != NULL && remote.family == H2_PAL_NET_FAMILY_IPV6 &&
+        (dual || strict) && bind.source_addr.scope_id != 0u) {
+      if (remote.ip[0] != 0xfeu || (remote.ip[1] & 0xc0u) != 0x80u ||
+          (remote.scope_id != 0u &&
+           remote.scope_id != bind.source_addr.scope_id)) {
+        rc = H2_PAL_ERR_UNAVAILABLE;
+        continue;
+      }
+      remote.scope_id = bind.source_addr.scope_id;
+    }
     exchange->stage = "tcp_open";
     rc = h2_pal_net_tcp_open_bound(net, remote.family, bind_ptr,
                                    &exchange->socket);
@@ -326,60 +517,24 @@ static h2_pal_result_t open_transport(h2_corehttp_exchange_t* exchange,
     exchange->stage = "tcp_connect";
     for (;;) {
       uint32_t timeout_ms = 0u;
-      rc = remaining_connect_ms(exchange, true, &timeout_ms);
-      if (rc != H2_PAL_OK) {
-        break;
-      }
-      uint64_t now = 0u;
-      rc = h2_pal_time_get_monotonic_ms(exchange->provider->config.time, &now);
-      if (rc != H2_PAL_OK || now >= candidate_deadline) {
-        rc = rc != H2_PAL_OK ? rc : H2_PAL_ERR_TIMEOUT;
-        break;
-      }
-      if (timeout_ms > candidate_deadline - now) {
-        timeout_ms = (uint32_t)(candidate_deadline - now);
-      }
+      rc = remaining_until_ms(exchange, candidate_deadline, true, &timeout_ms);
+      if (rc != H2_PAL_OK) break;
       rc = h2_pal_net_tcp_connect(net, exchange->socket, &remote, timeout_ms);
       if (rc != H2_PAL_ERR_TIMEOUT && rc != H2_PAL_ERR_WOULD_BLOCK) {
         break;
       }
     }
+    H2_COREHTTP_TRACE_PHASE(exchange, "tcp", rc);
     if (rc == H2_PAL_OK) {
-      break;
+      rc = wrap_transport(exchange, url, candidate_deadline);
+      if (url->secure) H2_COREHTTP_TRACE_PHASE(exchange, "tls", rc);
+      if (rc == H2_PAL_OK || mode == H2_PAL_NET_IP_MODE_LEGACY) return rc;
     }
     h2_pal_net_close(net, exchange->socket);
     exchange->socket = -1;
     if (h2_pal_http_request_is_canceled(exchange->request)) {
       return H2_PAL_ERR_CLOSED;
     }
-  }
-  H2_COREHTTP_TRACE_PHASE(exchange, "tcp", rc);
-  if (rc != H2_PAL_OK) {
-    return rc;
-  }
-  uint32_t tls_timeout_ms = 0u;
-  rc = remaining_connect_ms(exchange, false, &tls_timeout_ms);
-  if (rc != H2_PAL_OK || !url->secure) {
-    return rc;
-  }
-
-  exchange->stage = "tls_wrap";
-  h2_pal_net_tls_config_t tls = {
-      .server_name = url->host,
-      .alpn = "http/1.1",
-      .root_ca_pem = exchange->provider->config.root_ca_pem,
-      .root_ca_pem_len = exchange->provider->config.root_ca_pem_len,
-      .verify = exchange->provider->config.tls_verify,
-  };
-  h2_pal_net_socket_t tls_socket = -1;
-  rc = h2_pal_net_tls_wrap(exchange->provider->config.net, exchange->socket,
-                           &tls, tls_timeout_ms, &tls_socket);
-  H2_COREHTTP_TRACE_PHASE(exchange, "tls", rc);
-  if (rc == H2_PAL_OK) {
-    exchange->socket = tls_socket;
-    /* Native setup/crypto may finish late; do not publish an expired
-     * connection. */
-    rc = remaining_connect_ms(exchange, false, &tls_timeout_ms);
   }
   return rc;
 }

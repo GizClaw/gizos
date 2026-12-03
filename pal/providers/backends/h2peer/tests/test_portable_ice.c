@@ -608,7 +608,41 @@ static void test_mixed_family_receive_makes_progress(void) {
   assert(state.elapsed_ms == 10u);
 }
 
+static void test_ipv4_check_yields_to_ipv6(void) {
+  uint64_t now_ms = 100u;
+  const h2_pal_time_api_t time = {.user = &now_ms, .vtable = &test_time_vtable};
+  Agent agent = {.net = &test_net,
+                 .time = &time,
+                 .ip_mode = H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST};
+  agent.transport.tcp_socket.fd = -1;
+  agent.local_candidates_count = 2;
+  agent.remote_candidates_count = 2;
+  for (int i = 0; i < 2; ++i) {
+    const h2_pal_net_addr_t addr = {
+        .family = i == 0 ? H2_PAL_NET_FAMILY_IPV6 : H2_PAL_NET_FAMILY_IPV4,
+        .ip = {1u},
+        .port = (uint16_t)(3000 + i)};
+    ice_candidate_create(&agent.local_candidates[i], i, ICE_CANDIDATE_TYPE_HOST,
+                         &addr);
+    ice_candidate_create(&agent.remote_candidates[i], i,
+                         ICE_CANDIDATE_TYPE_HOST, &addr);
+  }
+  agent.remote_candidates[0].priority++;
+  assert(agent_update_candidate_pairs(&agent) == 0);
+  assert(agent.candidate_pairs[0].local->addr.family == H2_PAL_NET_FAMILY_IPV6);
+  assert(agent_select_candidate_pair(&agent, 0u) == 0);
+  assert(agent.nominated_pair->local->addr.family == H2_PAL_NET_FAMILY_IPV4);
+  now_ms += 599u;
+  assert(agent_select_candidate_pair(&agent, 0u) == 0);
+  assert(agent.nominated_pair->local->addr.family == H2_PAL_NET_FAMILY_IPV4);
+  now_ms++;
+  assert(agent_select_candidate_pair(&agent, 0u) == 0);
+  assert(agent.nominated_pair->local->addr.family == H2_PAL_NET_FAMILY_IPV6);
+  assert(agent.candidate_pairs[1].state == ICE_CANDIDATE_STATE_FAILED);
+}
+
 int main(void) {
+  test_ipv4_check_yields_to_ipv6();
   test_mixed_family_receive_makes_progress();
   test_ipv6_stun_preserves_base_address();
   test_bounded_candidate_parser();

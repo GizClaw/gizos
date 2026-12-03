@@ -410,6 +410,34 @@ static void test_address_family_and_ipv6(void) {
 }
 #endif
 
+#if LWIP_IPV4 && LWIP_IPV6 && CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF
+static void test_ip_mode_replaces_dns_snapshot(void) {
+  begin_monitor();
+  assert(h2_esp_platform_get_ip_mode() == H2_PAL_NET_IP_MODE_LEGACY);
+  assert(h2_esp_platform_set_ip_mode(H2_PAL_NET_IP_MODE_IPV6_ONLY) ==
+         H2_PAL_ERR_UNSUPPORTED);
+  assert(h2_esp_platform_enable_ip_mode() == H2_PAL_OK);
+  assert(h2_esp_platform_get_ip_mode() == H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST);
+  s_wifi.dns[1].ip.type = ESP_IPADDR_TYPE_V6;
+  s_wifi.dns[1].ip.u_addr.ip6.addr[0] = 1u;
+  s_pending_queries = 1u;
+  assert(h2_esp_platform_set_ip_mode(H2_PAL_NET_IP_MODE_IPV6_ONLY) ==
+         H2_PAL_OK);
+  assert(ip_addr_isany(&s_servers[0]));
+  assert(IP_IS_V6(&s_servers[1]) && !ip_addr_isany(&s_servers[1]));
+  assert(s_terminated_queries == 1u);
+  s_wifi.dns_result[1] = ESP_FAIL;
+  assert(h2_esp_platform_set_ip_mode(H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST) ==
+         H2_PAL_ERR_IO);
+  assert(h2_esp_platform_get_ip_mode() == H2_PAL_NET_IP_MODE_IPV6_ONLY);
+  s_wifi.dns_result[1] = ESP_OK;
+  assert(h2_esp_platform_set_ip_mode(H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST) ==
+         H2_PAL_OK);
+  assert(s_servers[0].u_addr.ip4.addr == 0x01010101u);
+  assert(IP_IS_V6(&s_servers[1]));
+}
+#endif
+
 int main(void) {
   test_sdk_updated_both_views();
   test_default_switch_and_loss();
@@ -424,6 +452,9 @@ int main(void) {
 #if LWIP_IPV4 && LWIP_IPV6
   test_ipv6_netif_and_dns_scope();
   test_address_family_and_ipv6();
+#endif
+#if LWIP_IPV4 && LWIP_IPV6 && CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF
+  test_ip_mode_replaces_dns_snapshot();
 #endif
   h2_esp_platform_netif_monitor_deinit();
   puts("netif DNS tests passed");

@@ -345,6 +345,7 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
   pc->agent.log = config->log;
 
   pc->agent.net = config->net;
+  pc->agent.netif = config->netif;
   pc->agent.time = config->time;
   pc->agent.crypto = config->crypto;
   if (agent_create(&pc->agent) != 0) {

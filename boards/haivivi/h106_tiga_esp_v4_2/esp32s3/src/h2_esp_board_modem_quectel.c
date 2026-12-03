@@ -33,6 +33,8 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 
+#include "h2_esp_board_modem_pdp.h"
+
 #include <inttypes.h>
 #include "h2_atomic.h"
 #include "h2_atomic_static.h"
@@ -145,6 +147,10 @@ static bool s_ppp_data_mode;
 H2_ATOMIC_DEFINE_STATIC(bool, s_ppp_close_requested, false);
 static bool s_apn_auto_selected;
 static bool s_dce_apn_configured;
+static h2_pal_net_ip_mode_t s_pdp_mode;
+static h2_quectel_pdp_type_t s_pdp_type;
+static esp_event_handler_instance_t s_ip6_got_instance;
+H2_ATOMIC_DEFINE_STATIC(bool, s_ppp_ip6_ready, false);
 /* Module baud is independent of the lifetime of the local UART transport. */
 static int s_modem_baud = 115200;
 
@@ -896,7 +902,8 @@ static bool modem_data_is_open(void) {
   h2_pal_modem_data_status_t status = {0};
   return h2_pal_modem_get_data_status(&s_modem.platform, &status) ==
              H2_PAL_OK &&
-         status.state == H2_PAL_MODEM_DATA_OPEN && status.ip4_valid != 0u;
+         status.state == H2_PAL_MODEM_DATA_OPEN &&
+         (status.ip4_valid != 0u || h2_atomic_load(&s_ppp_ip6_ready));
 }
 
 static h2_pal_result_t modem_data_state_set(h2_pal_modem_data_state_t state,
@@ -904,6 +911,8 @@ static h2_pal_result_t modem_data_state_set(h2_pal_modem_data_state_t state,
   const h2_pal_result_t rc =
       h2_pal_mutex_lock(s_modem.config.sync_api, s_modem.lock);
   if (rc != H2_PAL_OK) return rc;
+  if (state == H2_PAL_MODEM_DATA_OPENING || state == H2_PAL_MODEM_DATA_CLOSED)
+    h2_atomic_store(&s_ppp_ip6_ready, false);
   if (state == H2_PAL_MODEM_DATA_OPENING)
     memset(&s_modem.data_status, 0, sizeof(s_modem.data_status));
   s_modem.data_status.state = state;
@@ -917,6 +926,7 @@ static void tiga_modem_mark_data_closed(h2_pal_result_t result,
   if (h2_pal_mutex_lock(s_modem.config.sync_api, s_modem.lock) != H2_PAL_OK)
     return;
   s_modem.data_status.state = H2_PAL_MODEM_DATA_CLOSED;
+  h2_atomic_store(&s_ppp_ip6_ready, false);
   s_modem.data_status.ip4_valid = 0u;
   s_modem.data_status.last_error = result;
   if (post_event) {
@@ -1089,8 +1099,36 @@ static void tiga_modem_ppp_ip_handler_locked(void* arg, esp_event_base_t base,
                                              void* event_data) {
   (void)arg;
   (void)base;
+  if (event_id == IP_EVENT_GOT_IP6) {
+    const ip_event_got_ip6_t* got_ip6 = event_data;
+    if (got_ip6 == NULL || got_ip6->esp_netif != s_ppp_netif ||
+        h2_atomic_load(&s_sim_data_invalid) ||
+        h2_atomic_load(&s_ppp_close_requested) ||
+        h2_esp_platform_get_ip_mode() == H2_PAL_NET_IP_MODE_LEGACY ||
+        !h2_pal_net_ipv6_is_non_link_local_unicast(
+            (const uint8_t*)got_ip6->ip6_info.ip.addr))
+      return;
+    if (s_modem.data_status.state != H2_PAL_MODEM_DATA_OPEN &&
+        s_modem.data_status.state != H2_PAL_MODEM_DATA_OPENING)
+      return;
+    h2_atomic_store(&s_ppp_ip6_ready, true);
+    esp_netif_action_connected(s_ppp_netif, base, event_id, event_data);
+    const bool opened = s_modem.data_status.state != H2_PAL_MODEM_DATA_OPEN;
+    s_modem.data_status.state = H2_PAL_MODEM_DATA_OPEN;
+    s_modem.data_status.last_error = H2_PAL_OK;
+    if (s_ppp_events != NULL)
+      xEventGroupSetBits(s_ppp_events, H2_TIGA_ESP_MODEM_PPP_GOT_IP_BIT);
+    tiga_modem_report_netif_change();
+    if (opened)
+      tiga_modem_post_event(H2_PAL_SYSTEM_EVENT_TYPE_MODEM_DATA_OPENED,
+                            &s_modem.data_status, sizeof(s_modem.data_status));
+    return;
+  }
   if (event_id == IP_EVENT_PPP_GOT_IP) {
-    if (h2_atomic_load(&s_sim_data_invalid)) return;
+    if (h2_atomic_load(&s_sim_data_invalid) ||
+        h2_atomic_load(&s_ppp_close_requested))
+      return;
+    if (h2_esp_platform_get_ip_mode() == H2_PAL_NET_IP_MODE_IPV6_ONLY) return;
     esp_netif_action_connected(s_ppp_netif, base, event_id, event_data);
     const ip_event_got_ip_t* got_ip = (const ip_event_got_ip_t*)event_data;
     s_modem.data_status.state = H2_PAL_MODEM_DATA_OPEN;
@@ -1102,12 +1140,14 @@ static void tiga_modem_ppp_ip_handler_locked(void* arg, esp_event_base_t base,
     esp_netif_dns_info_t dns;
     if (s_ppp_netif != NULL &&
         esp_netif_get_dns_info(s_ppp_netif, ESP_NETIF_DNS_MAIN, &dns) ==
-            ESP_OK) {
+            ESP_OK &&
+        dns.ip.type == ESP_IPADDR_TYPE_V4) {
       s_modem.data_status.dns1_ip4 = dns.ip.u_addr.ip4.addr;
     }
     if (s_ppp_netif != NULL &&
         esp_netif_get_dns_info(s_ppp_netif, ESP_NETIF_DNS_BACKUP, &dns) ==
-            ESP_OK) {
+            ESP_OK &&
+        dns.ip.type == ESP_IPADDR_TYPE_V4) {
       s_modem.data_status.dns2_ip4 = dns.ip.u_addr.ip4.addr;
     }
     if (s_ppp_events != NULL) {
@@ -1273,6 +1313,8 @@ static h2_pal_result_t modem_create_transport(void) {
   if (err != ESP_OK) {
     return map_esp_error(err);
   }
+  const h2_pal_result_t guarded = h2_esp_platform_guard_ip4_output(s_ppp_netif);
+  if (guarded != H2_PAL_OK) return guarded;
   s_cmux_enabled = false;
   tiga_modem_rx_set_source(TIGA_MODEM_RX_UART);
 
@@ -1341,6 +1383,12 @@ static h2_pal_result_t tiga_modem_init(void* user) {
     err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_PPP_LOST_IP,
                                               tiga_modem_ppp_ip_handler, NULL,
                                               &s_ip_lost_instance);
+  }
+  if (err == ESP_OK &&
+      h2_esp_platform_get_ip_mode() != H2_PAL_NET_IP_MODE_LEGACY) {
+    err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_GOT_IP6,
+                                              tiga_modem_ppp_ip_handler, NULL,
+                                              &s_ip6_got_instance);
   }
   if (err == ESP_OK) {
     err = esp_event_handler_instance_register(
@@ -1415,6 +1463,12 @@ static h2_pal_result_t modem_destroy_transport(uint32_t timeout_ms) {
     if (err != ESP_OK) return map_esp_error(err);
     s_ppp_status_instance = NULL;
   }
+  if (s_ip6_got_instance != NULL) {
+    const esp_err_t err = esp_event_handler_instance_unregister(
+        IP_EVENT, IP_EVENT_GOT_IP6, s_ip6_got_instance);
+    if (err != ESP_OK) return map_esp_error(err);
+    s_ip6_got_instance = NULL;
+  }
   if (s_ip_lost_instance != NULL) {
     const esp_err_t err = esp_event_handler_instance_unregister(
         IP_EVENT, IP_EVENT_PPP_LOST_IP, s_ip_lost_instance);
@@ -1435,6 +1489,7 @@ static h2_pal_result_t modem_destroy_transport(uint32_t timeout_ms) {
     s_dce = NULL;
   }
   if (s_ppp_netif != NULL) {
+    h2_esp_platform_unguard_ip4_output(s_ppp_netif);
     h2_esp_platform_netif_unregister(s_ppp_netif);
     esp_netif_destroy(s_ppp_netif);
     s_ppp_netif = NULL;
@@ -1891,14 +1946,20 @@ static h2_pal_result_t tiga_modem_wait_registered(uint32_t timeout_ms) {
   return H2_PAL_ERR_TIMEOUT;
 }
 
-static h2_pal_result_t tiga_modem_set_apn(
-    h2_pal_modem_t* platform, const h2_pal_modem_apn_config_t* config) {
-  h2_pal_result_t rc = h2_quectel_modem_set_apn(platform, config);
+static h2_pal_result_t tiga_modem_apply_pdp(
+    h2_pal_modem_t* platform, const h2_pal_modem_apn_config_t* config,
+    h2_quectel_pdp_type_t pdp_type) {
+  h2_pal_result_t rc =
+      h2_quectel_modem_set_apn_with_pdp(platform, config, pdp_type);
   if (rc != H2_PAL_OK) {
     return rc;
   }
   if (s_dce != NULL) {
-    esp_err_t err = esp_modem_set_apn(s_dce, config->apn);
+    const char* protocol = pdp_type == H2_QUECTEL_PDP_IPV6 ? "IPV6" : "IPV4V6";
+    esp_err_t err =
+        pdp_type == H2_QUECTEL_PDP_IPV4
+            ? esp_modem_set_apn(s_dce, config->apn)
+            : h2_tiga_modem_configure_pdp(s_dce, config->apn, protocol);
     if (err != ESP_OK) {
       ESP_LOGW(TAG, "set esp_modem APN failed: %s", esp_err_to_name(err));
       s_dce_apn_configured = false;
@@ -1923,8 +1984,24 @@ static h2_pal_result_t tiga_modem_set_apn(
   } else {
     s_dce_apn_configured = false;
   }
-  s_apn_auto_selected = false;
+  s_pdp_type = pdp_type;
   return H2_PAL_OK;
+}
+
+static h2_pal_result_t tiga_modem_set_apn(
+    h2_pal_modem_t* platform, const h2_pal_modem_apn_config_t* config) {
+  const h2_pal_net_ip_mode_t mode = h2_esp_platform_get_ip_mode();
+  h2_quectel_pdp_type_t type = H2_QUECTEL_PDP_IPV4;
+  if (mode == H2_PAL_NET_IP_MODE_IPV6_ONLY) type = H2_QUECTEL_PDP_IPV6;
+  if (mode == H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST)
+    type = H2_QUECTEL_PDP_DUAL_STACK;
+  h2_pal_result_t rc = tiga_modem_apply_pdp(platform, config, type);
+  if (type == H2_QUECTEL_PDP_DUAL_STACK &&
+      (rc == H2_PAL_ERR_IO || rc == H2_PAL_ERR_TIMEOUT))
+    rc = tiga_modem_apply_pdp(platform, config, H2_QUECTEL_PDP_IPV4);
+  if (rc == H2_PAL_OK) s_pdp_mode = mode;
+  if (rc == H2_PAL_OK) s_apn_auto_selected = false;
+  return rc;
 }
 
 typedef struct {
@@ -2194,6 +2271,93 @@ static h2_pal_result_t tiga_modem_close(h2_pal_modem_t* platform,
   return rc;
 }
 
+static h2_pal_result_t tiga_modem_dial_once(void* user, uint32_t timeout_ms) {
+  (void)user;
+  const TickType_t start_ticks = xTaskGetTickCount();
+  h2_pal_result_t rc;
+  xEventGroupClearBits(s_ppp_events, H2_TIGA_ESP_MODEM_PPP_GOT_IP_BIT |
+                                         H2_TIGA_ESP_MODEM_PPP_STOPPED_BIT |
+                                         H2_TIGA_ESP_MODEM_PPP_ERROR_BIT);
+  rc = modem_data_state_set(H2_PAL_MODEM_DATA_OPENING, H2_PAL_OK);
+  if (rc != H2_PAL_OK) return rc;
+
+  h2_atomic_store(&s_sim_data_invalid, false);
+  esp_err_t err = modem_enter_data_mode();
+  /* Reset framing after the temporary command-terminal swap. */
+  tiga_modem_rx_restart();
+  if (err != ESP_OK) {
+    const h2_pal_result_t error = map_esp_error(err);
+    return error;
+  }
+
+  uint32_t remaining_ms = remaining_timeout_ms(timeout_ms, start_ticks);
+  if (remaining_ms == 0u) return H2_PAL_ERR_TIMEOUT;
+
+  TickType_t wait_ticks = pdMS_TO_TICKS(remaining_ms);
+  h2_atomic_ptr_store(&s_sdk_wait_task, xTaskGetCurrentTaskHandle(),
+                      H2_ATOMIC_SEQ_CST);
+  EventBits_t bits = xEventGroupWaitBits(s_ppp_events,
+                                         H2_TIGA_ESP_MODEM_PPP_GOT_IP_BIT |
+                                             H2_TIGA_ESP_MODEM_PPP_STOPPED_BIT |
+                                             H2_TIGA_ESP_MODEM_PPP_ERROR_BIT,
+                                         pdFALSE, pdFALSE, wait_ticks);
+  h2_atomic_ptr_store(&s_sdk_wait_task, NULL, H2_ATOMIC_SEQ_CST);
+  if (!h2_atomic_load(&s_power_requested)) return H2_PAL_ERR_CLOSED;
+  if ((bits & H2_TIGA_ESP_MODEM_PPP_GOT_IP_BIT) != 0u && modem_data_is_open()) {
+    tiga_modem_report_netif_change();
+    return H2_PAL_OK;
+  }
+
+  h2_pal_result_t failure = (bits & H2_TIGA_ESP_MODEM_PPP_ERROR_BIT) != 0u
+                                ? H2_PAL_ERR_IO
+                                : H2_PAL_ERR_TIMEOUT;
+  ESP_LOGW(TAG, "PPP open failed bits=0x%" PRIx32 " last_error=%d",
+           (uint32_t)bits, failure);
+  return failure;
+}
+
+typedef struct {
+  TickType_t start;
+  uint32_t timeout_ms;
+} tiga_modem_dial_t;
+
+static uint32_t tiga_modem_dial_remaining(void* user) {
+  const tiga_modem_dial_t* dial = user;
+  return remaining_timeout_ms(dial->timeout_ms, dial->start);
+}
+
+static h2_pal_result_t tiga_modem_retry_ipv4(void* user) {
+  /* Invalidate delayed GOT_IP from the first session until the next dial. */
+  if (h2_atomic_load(&s_sim_data_invalid) ||
+      !h2_atomic_load(&s_power_requested))
+    return H2_PAL_ERR_CLOSED;
+  h2_atomic_store(&s_ppp_close_requested, true);
+  h2_pal_result_t rc = map_esp_error(modem_leave_data_mode());
+  tiga_modem_rx_restart();
+  if (rc == H2_PAL_OK)
+    rc = h2_esp_platform_ppp_quiesce(s_ppp_netif,
+                                     tiga_modem_dial_remaining(user));
+  if (rc == H2_PAL_OK) {
+    /* A rejected or already-terminated session can reject redundant hangup.
+     * The SDK link is quiescent and the new CGDCONT must still succeed. */
+    (void)h2_quectel_modem_drop_ppp(&s_modem);
+    h2_pal_modem_apn_config_t config = {0};
+    memcpy(config.apn, s_modem.last_apn, sizeof(config.apn));
+    memcpy(config.username, s_modem.last_username, sizeof(config.username));
+    memcpy(config.password, s_modem.last_password, sizeof(config.password));
+    if (h2_atomic_load(&s_sim_data_invalid) ||
+        !h2_atomic_load(&s_power_requested))
+      rc = H2_PAL_ERR_CLOSED;
+    else if (tiga_modem_dial_remaining(user) == 0u)
+      rc = H2_PAL_ERR_TIMEOUT;
+    else
+      rc =
+          tiga_modem_apply_pdp(&s_modem.platform, &config, H2_QUECTEL_PDP_IPV4);
+  }
+  h2_atomic_store(&s_ppp_close_requested, false);
+  return rc;
+}
+
 static h2_pal_result_t tiga_modem_data_open(h2_pal_modem_t* platform,
                                             uint32_t timeout_ms) {
   (void)platform;
@@ -2215,12 +2379,7 @@ static h2_pal_result_t tiga_modem_data_open(h2_pal_modem_t* platform,
     return H2_PAL_OK;
   }
 
-  xEventGroupClearBits(s_ppp_events, H2_TIGA_ESP_MODEM_PPP_GOT_IP_BIT |
-                                         H2_TIGA_ESP_MODEM_PPP_STOPPED_BIT |
-                                         H2_TIGA_ESP_MODEM_PPP_ERROR_BIT);
-  rc = modem_data_state_set(H2_PAL_MODEM_DATA_OPENING, H2_PAL_OK);
-  if (rc != H2_PAL_OK) return rc;
-
+  if (s_pdp_mode != h2_esp_platform_get_ip_mode()) s_dce_apn_configured = false;
   rc = tiga_modem_configure_apn_from_imsi();
   if (rc != H2_PAL_OK) {
     (void)modem_data_state_set(H2_PAL_MODEM_DATA_CLOSED, rc);
@@ -2239,44 +2398,17 @@ static h2_pal_result_t tiga_modem_data_open(h2_pal_modem_t* platform,
     return rc;
   }
 
-  h2_atomic_store(&s_sim_data_invalid, false);
-  esp_err_t err = modem_enter_data_mode();
-  /* Reset framing after the temporary command-terminal swap. */
-  tiga_modem_rx_restart();
-  if (err != ESP_OK) {
-    const h2_pal_result_t error = map_esp_error(err);
-    tiga_modem_cleanup_ppp_session(error);
-    return error;
-  }
-
-  remaining_ms = remaining_timeout_ms(timeout_ms, start_ticks);
-  if (remaining_ms == 0u) {
-    tiga_modem_cleanup_ppp_session(H2_PAL_ERR_TIMEOUT);
-    return H2_PAL_ERR_TIMEOUT;
-  }
-
-  TickType_t wait_ticks = pdMS_TO_TICKS(remaining_ms);
-  h2_atomic_ptr_store(&s_sdk_wait_task, xTaskGetCurrentTaskHandle(),
-                      H2_ATOMIC_SEQ_CST);
-  bits = xEventGroupWaitBits(s_ppp_events,
-                             H2_TIGA_ESP_MODEM_PPP_GOT_IP_BIT |
-                                 H2_TIGA_ESP_MODEM_PPP_STOPPED_BIT |
-                                 H2_TIGA_ESP_MODEM_PPP_ERROR_BIT,
-                             pdFALSE, pdFALSE, wait_ticks);
-  h2_atomic_ptr_store(&s_sdk_wait_task, NULL, H2_ATOMIC_SEQ_CST);
-  if (!h2_atomic_load(&s_power_requested)) return H2_PAL_ERR_CLOSED;
-  if ((bits & H2_TIGA_ESP_MODEM_PPP_GOT_IP_BIT) != 0u && modem_data_is_open()) {
-    tiga_modem_report_netif_change();
-    return H2_PAL_OK;
-  }
-
-  h2_pal_result_t failure = (bits & H2_TIGA_ESP_MODEM_PPP_ERROR_BIT) != 0u
-                                ? H2_PAL_ERR_IO
-                                : H2_PAL_ERR_TIMEOUT;
-  tiga_modem_cleanup_ppp_session(failure);
-  ESP_LOGW(TAG, "PPP open failed bits=0x%" PRIx32 " last_error=%d",
-           (uint32_t)bits, failure);
-  return failure;
+  const h2_board_modem_dial_ops_t ops = {
+      tiga_modem_dial_remaining, tiga_modem_dial_once, tiga_modem_retry_ipv4};
+  tiga_modem_dial_t dial = {start_ticks, timeout_ms};
+  rc = h2_board_modem_dial_run(&ops, &dial,
+                               s_pdp_type == H2_QUECTEL_PDP_DUAL_STACK);
+  if (s_pdp_mode == H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST &&
+      s_pdp_type == H2_QUECTEL_PDP_IPV4)
+    s_dce_apn_configured = false;
+  if (rc != H2_PAL_OK && rc != H2_PAL_ERR_CLOSED)
+    tiga_modem_cleanup_ppp_session(rc);
+  return rc;
 }
 
 static h2_pal_result_t tiga_modem_data_close(h2_pal_modem_t* platform,

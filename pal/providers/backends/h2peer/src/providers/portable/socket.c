@@ -4,6 +4,12 @@
 
 int udp_socket_open(UdpSocket* udp_socket, const h2_pal_net_api_t* net,
                     h2_pal_net_family_t family, uint16_t port) {
+  return udp_socket_open_bound(udp_socket, net, family, port, NULL);
+}
+
+int udp_socket_open_bound(UdpSocket* udp_socket, const h2_pal_net_api_t* net,
+                          h2_pal_net_family_t family, uint16_t port,
+                          const h2_pal_net_bind_t* bind) {
   if (udp_socket == NULL || net == NULL ||
       !h2_peer_net_addr_family_is_valid(family)) {
     return -1;
@@ -12,7 +18,7 @@ int udp_socket_open(UdpSocket* udp_socket, const h2_pal_net_api_t* net,
   udp_socket->fd = -1;
   udp_socket->net = net;
   int result = h2_pal_net_udp_open_bound(
-      net, family, port, NULL, &udp_socket->fd, &udp_socket->bind_addr);
+      net, family, port, bind, &udp_socket->fd, &udp_socket->bind_addr);
   if (result != H2_PAL_OK || udp_socket->bind_addr.family != family) {
     if (udp_socket->fd >= 0) {
       h2_pal_net_close(net, udp_socket->fd);

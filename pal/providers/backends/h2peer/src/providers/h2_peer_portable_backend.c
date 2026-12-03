@@ -306,6 +306,7 @@ static h2_pal_result_t h2_peer_portable_create_connection(
   config.crypto = peer->owner->config.crypto;
   config.dtls = peer->owner->config.dtls;
   config.sctp = peer->owner->config.sctp;
+  config.netif = peer->owner->config.netif;
   config.audio_codec = CODEC_OPUS;
   config.video_codec = CODEC_NONE;
   config.datachannel = DATA_CHANNEL_BINARY;

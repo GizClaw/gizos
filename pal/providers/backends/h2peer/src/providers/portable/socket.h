@@ -17,6 +17,9 @@ typedef struct TcpSocket {
 
 int udp_socket_open(UdpSocket* udp_socket, const h2_pal_net_api_t* net,
                     h2_pal_net_family_t family, uint16_t port);
+int udp_socket_open_bound(UdpSocket* udp_socket, const h2_pal_net_api_t* net,
+                          h2_pal_net_family_t family, uint16_t port,
+                          const h2_pal_net_bind_t* bind);
 void udp_socket_close(UdpSocket* udp_socket);
 int udp_socket_sendto(UdpSocket* udp_socket, const h2_pal_net_addr_t* addr,
                       const uint8_t* buf, int len);

@@ -4,6 +4,7 @@
 #include "application/h2_pal_webrtc.h"
 #include "net/h2_pal_dtls.h"
 #include "net/h2_pal_net.h"
+#include "net/h2_pal_netif.h"
 #include "net/h2_pal_sctp.h"
 #include "os/h2_pal_crypto.h"
 #include "os/h2_pal_log.h"
@@ -61,6 +62,8 @@ typedef struct h2_peer_config {
   const h2_pal_dtls_api_t* dtls;
   /** Required borrowed SCTP capability used by WebRTC DataChannels. */
   const h2_pal_sctp_api_t* sctp;
+  /** Optional Netif PAL. Snapshot and bind to the existing default route. */
+  const h2_pal_netif_api_t* netif;
 } h2_peer_config_t;
 
 /**

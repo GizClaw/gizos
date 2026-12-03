@@ -43,4 +43,28 @@ static inline h2_pal_result_t h2_board_modem_close_run(
   return rc != H2_PAL_OK ? rc : unlock_rc;
 }
 
+typedef struct {
+  uint32_t (*remaining)(void* user);
+  h2_pal_result_t (*dial)(void* user, uint32_t timeout_ms);
+  h2_pal_result_t (*prepare_ipv4)(void* user);
+} h2_board_modem_dial_ops_t;
+
+/* An assigned IPv4 lease already succeeds on a dual-stack request. Only a
+ * failed session can consume the one IPv4 retry. */
+static inline h2_pal_result_t h2_board_modem_dial_run(
+    const h2_board_modem_dial_ops_t* ops, void* user, bool dual_stack) {
+  uint32_t remaining = ops->remaining(user);
+  if (remaining == 0u) return H2_PAL_ERR_TIMEOUT;
+  const uint32_t first_ms =
+      dual_stack && remaining >= 4000u ? remaining - remaining / 3u : remaining;
+  h2_pal_result_t rc = ops->dial(user, first_ms);
+  if (!dual_stack || (rc != H2_PAL_ERR_IO && rc != H2_PAL_ERR_TIMEOUT) ||
+      ops->remaining(user) == 0u)
+    return rc;
+  rc = ops->prepare_ipv4(user);
+  if (rc != H2_PAL_OK) return rc;
+  remaining = ops->remaining(user);
+  return remaining != 0u ? ops->dial(user, remaining) : H2_PAL_ERR_TIMEOUT;
+}
+
 #endif

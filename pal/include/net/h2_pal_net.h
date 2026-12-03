@@ -37,6 +37,14 @@ typedef enum h2_pal_net_family {
   H2_PAL_NET_FAMILY_IPV6 = 6,
 } h2_pal_net_family_t;
 
+/** Address-family policy of one network provider. LEGACY selects its
+ * existing behavior and indicates that runtime policy selection is absent. */
+typedef enum h2_pal_net_ip_mode {
+  H2_PAL_NET_IP_MODE_LEGACY = 0,
+  H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST = 1,
+  H2_PAL_NET_IP_MODE_IPV6_ONLY = 2,
+} h2_pal_net_ip_mode_t;
+
 typedef struct h2_pal_net_addr {
   h2_pal_net_family_t family;
   uint16_t port;
@@ -234,12 +242,34 @@ typedef struct h2_pal_net_vtable {
   int (*get_host_addr_family)(void* user, const char* iface_prefix,
                               h2_pal_net_family_t family,
                               h2_pal_net_addr_t* out_addr);
+  /** Query the current policy. Missing or disabled support returns LEGACY. */
+  h2_pal_net_ip_mode_t (*get_ip_mode)(void* user);
+  /** Apply a runtime policy before rebuilding connections. The caller owns
+   * link/session restart and must serialize changes. */
+  h2_pal_result_t (*set_ip_mode)(void* user, h2_pal_net_ip_mode_t mode);
 } h2_pal_net_vtable_t;
 
 typedef struct h2_pal_net_api {
   void* user;
   const h2_pal_net_vtable_t* vtable;
 } h2_pal_net_api_t;
+
+static inline h2_pal_net_ip_mode_t h2_pal_net_get_ip_mode(
+    const h2_pal_net_api_t* api) {
+  return api != NULL && api->vtable != NULL && api->vtable->get_ip_mode != NULL
+             ? api->vtable->get_ip_mode(api->user)
+             : H2_PAL_NET_IP_MODE_LEGACY;
+}
+
+static inline h2_pal_result_t h2_pal_net_set_ip_mode(
+    const h2_pal_net_api_t* api, h2_pal_net_ip_mode_t mode) {
+  if (mode != H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST &&
+      mode != H2_PAL_NET_IP_MODE_IPV6_ONLY)
+    return H2_PAL_ERR_INVALID_ARG;
+  return api != NULL && api->vtable != NULL && api->vtable->set_ip_mode != NULL
+             ? api->vtable->set_ip_mode(api->user, mode)
+             : H2_PAL_ERR_UNSUPPORTED;
+}
 
 static inline h2_pal_result_t h2_pal_net_resolve_all(
     const h2_pal_net_api_t* api, const char* host, h2_pal_net_family_t family,

@@ -79,6 +79,11 @@ h2_pal_result_t h2_esp_board_task_configure(
   return h2_esp_platform_task_configure(&policy);
 }
 
+h2_pal_result_t h2_esp_board_enable_ip_mode(void) {
+  if (s_runtime_config_ready) return H2_PAL_ERR_INVALID_STATE;
+  return h2_esp_platform_enable_ip_mode();
+}
+
 h2_pal_result_t h2_esp_board_runtime_config(h2_runtime_config_t* out_config) {
   if (out_config == NULL) {
     return H2_PAL_ERR_INVALID_ARG;
@@ -111,6 +116,7 @@ h2_pal_result_t h2_esp_board_runtime_config(h2_runtime_config_t* out_config) {
       .net = h2_esp_platform_net_api(),
       .time = h2_esp_board_time_api(),
       .log = h2_esp_board_log_api(),
+      .netif = h2_esp_platform_netif_api(),
   };
   rc = h2_corehttp_create(&http_config, &s_runtime_http, &s_runtime_http_api);
   if (rc != H2_PAL_OK) {

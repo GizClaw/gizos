@@ -42,6 +42,7 @@ const h2_pal_webrtc_api_t* h2_esp_platform_webrtc_api(void) {
         .crypto = h2_esp_platform_crypto_api(),
         .dtls = h2_esp_platform_dtls_api(),
         .sctp = NULL,
+        .netif = h2_esp_platform_netif_api(),
     };
     h2_esp_h2peer_initialized = 1;
     h2_peer_config_t wired_config = config;

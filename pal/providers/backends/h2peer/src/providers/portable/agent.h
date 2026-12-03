@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "net/h2_pal_net.h"
+#include "net/h2_pal_netif.h"
 #include "os/h2_pal_crypto.h"
 #include "os/h2_pal_log.h"
 #include "os/h2_pal_time.h"
@@ -49,6 +50,11 @@ struct Agent {
   const h2_pal_net_api_t* net;
   const h2_pal_time_api_t* time;
   const h2_pal_crypto_api_t* crypto;
+  const h2_pal_netif_api_t* netif;
+  h2_pal_net_ip_mode_t ip_mode;
+  h2_pal_netif_status_t selected_netif;
+  uint32_t pair_check_ms;
+  uint64_t next_check_ms;
 
   char remote_ufrag[ICE_UFRAG_LENGTH + 1];
   char remote_upwd[ICE_UPWD_LENGTH + 1];

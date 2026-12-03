@@ -1312,7 +1312,99 @@ static int test_address_fallback_connection_deadline(void) {
   return 0;
 }
 
+static h2_pal_net_ip_mode_t test_ip_mode;
+static unsigned test_dns_families;
+static h2_pal_net_ip_mode_t policy_mode(void* user) {
+  (void)user;
+  return test_ip_mode;
+}
+static h2_pal_result_t policy_start(void* user, const char* host,
+                                    h2_pal_net_family_t family,
+                                    h2_pal_net_resolver_t** out) {
+  (void)user;
+  (void)host;
+  static char answers[2];
+  test_dns_families |= 1u << (unsigned)family;
+  *out = (h2_pal_net_resolver_t*)&answers[family == H2_PAL_NET_FAMILY_IPV6];
+  return H2_PAL_OK;
+}
+static h2_pal_net_resolver_t* test_aaaa;
+static h2_pal_result_t policy_poll(void* user, h2_pal_net_resolver_t* resolver,
+                                   h2_pal_net_addr_list_t* out, uint32_t ms) {
+  (void)user;
+  (void)ms;
+  memset(out, 0, sizeof(*out));
+  out->count = 1u;
+  out->addrs[0].family =
+      resolver == test_aaaa ? H2_PAL_NET_FAMILY_IPV6 : H2_PAL_NET_FAMILY_IPV4;
+  out->addrs[0].ip[0] = 1u;
+  return H2_PAL_OK;
+}
+static void policy_resolve_close(void* user, h2_pal_net_resolver_t* resolver) {
+  (void)resolver;
+  ((fake_http_platform_t*)user)->resolver_close_count++;
+}
+static h2_pal_result_t policy_connect(void* user, h2_pal_net_socket_t socket,
+                                      const h2_pal_net_addr_t* addr,
+                                      uint32_t ms) {
+  fake_http_platform_t* platform = user;
+  if (addr->family == H2_PAL_NET_FAMILY_IPV4 &&
+      platform->connect_remaining_ms != 0u) {
+    platform->now_ms += ms;
+    return H2_PAL_ERR_TIMEOUT;
+  }
+  platform->connect_remaining_ms = 0u;
+  return candidate_base->tcp_connect(user, socket, addr, ms);
+}
+static int test_selectable_network_policy(void) {
+  for (unsigned mode = 0; mode < 3u; ++mode) {
+    fake_http_platform_t platform;
+    fake_http_platform_init(&platform);
+    platform.time_step_ms = 0u;
+    platform.connect_remaining_ms = mode == 1u;
+    candidate_base = platform.net.vtable;
+    h2_pal_net_vtable_t vtable = *candidate_base;
+    vtable.get_ip_mode = policy_mode;
+    vtable.resolve_start_family = policy_start;
+    vtable.resolve_poll_all = policy_poll;
+    vtable.resolve_close = policy_resolve_close;
+    vtable.tcp_connect = policy_connect;
+    platform.net.vtable = &vtable;
+    test_ip_mode = mode == 2u ? H2_PAL_NET_IP_MODE_IPV6_ONLY
+                              : H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST;
+    CHECK(policy_start(NULL, "", H2_PAL_NET_FAMILY_IPV6, &test_aaaa) ==
+          H2_PAL_OK);
+    test_dns_families = 0u;
+    for (unsigned i = 0; i < 2; ++i)
+      fake_http_platform_add_response(
+          &platform, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    h2_pal_http_api_t api;
+    h2_corehttp_t* provider = create_provider(&platform, &api, NULL, 0u);
+    CHECK(provider != NULL);
+    h2_pal_http_request_t request = {.method = H2_PAL_HTTP_GET,
+                                     .url = {"https://example.test/", 21u},
+                                     .timeout_ms = 4000,
+                                     .connect_timeout_ms = 2000};
+    h2_pal_http_response_t response;
+    if (mode == 1u) {
+      /* Leave the injected IPv4 stall armed, but don't charge it again on IPv6.
+       */
+      platform.ipv6_connect_remaining_ms = 0u;
+    }
+    CHECK(h2_pal_http_request(&api, &request, &response) == H2_PAL_OK);
+    CHECK(platform.connected_family ==
+          (mode == 0u ? H2_PAL_NET_FAMILY_IPV4 : H2_PAL_NET_FAMILY_IPV6));
+    CHECK(platform.open_count == (mode == 1u ? 2 : 1));
+    CHECK(platform.now_ms == (mode == 1u ? 750u : 0u));
+    CHECK(test_dns_families == ((1u << 6u) | (mode == 2u ? 0u : (1u << 4u))));
+    h2_pal_http_response_free(&api, &response);
+    h2_corehttp_destroy(provider);
+  }
+  return 0;
+}
+
 int main(void) {
+  if (test_selectable_network_policy() != 0) return 1;
   if (test_address_fallback_connection_deadline() != 0) return 1;
   if (test_connection_deadlines() != 0) return 1;
   if (test_reconnect_deadlines() != 0) return 1;

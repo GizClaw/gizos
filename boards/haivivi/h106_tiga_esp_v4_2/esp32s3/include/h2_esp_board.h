@@ -42,6 +42,8 @@ struct h2_esp_task_policy_config;
 h2_pal_result_t h2_esp_board_task_configure(
     const struct h2_esp_task_policy_config* config);
 
+/** Opt in before publishing runtime configuration or starting network I/O. */
+h2_pal_result_t h2_esp_board_enable_ip_mode(void);
 h2_pal_result_t h2_esp_board_runtime_config(h2_runtime_config_t* out_config);
 
 /**

@@ -1,3 +1,4 @@
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 #define AGENT_POLL_TIMEOUT 10
 #define AGENT_CONNCHECK_PERIOD 100
 #define AGENT_CONNCHECK_TIMEOUT_MS 2000u
+#define AGENT_PREFERRED_CHECK_MS 600u
 #define AGENT_STUN_RECV_MAXTIMES 1000
 
 static void agent_turn_deallocate(Agent* agent);
@@ -62,17 +64,37 @@ int agent_create(Agent* agent) {
   if (agent->net == NULL || agent->time == NULL || agent->crypto == NULL) {
     return -1;
   }
+  agent->ip_mode = h2_pal_net_get_ip_mode(agent->net);
   agent->udp_sockets[0].fd = -1;
   agent->udp_sockets[1].fd = -1;
   agent->udp_receive_next = 0u;
   memset(&agent->transport, 0, sizeof(agent->transport));
   agent->transport.tcp_socket.fd = -1;
   agent->transport_pair = NULL;
-  ret = udp_socket_open(&agent->udp_sockets[0], agent->net,
-                        H2_PAL_NET_FAMILY_IPV4, 0u);
+  h2_pal_net_bind_t bind = {.type = H2_PAL_NET_BIND_NETIF,
+                            .netif = &agent->selected_netif.ref};
+  const h2_pal_net_bind_t* bind_ptr = NULL;
+  if (agent->netif != NULL && agent->ip_mode != H2_PAL_NET_IP_MODE_LEGACY) {
+    if (h2_pal_netif_get_status(agent->netif, NULL, &agent->selected_netif) !=
+            H2_PAL_OK ||
+        !h2_pal_netif_status_is_usable(&agent->selected_netif))
+      return -1;
+    bind_ptr = &bind;
+  }
+  ret = -1;
+  if (agent->ip_mode != H2_PAL_NET_IP_MODE_IPV6_ONLY &&
+      (bind_ptr == NULL ||
+       agent->selected_netif.ipv4.family == H2_PAL_NET_FAMILY_IPV4))
+    ret = udp_socket_open_bound(&agent->udp_sockets[0], agent->net,
+                                H2_PAL_NET_FAMILY_IPV4, 0u, bind_ptr);
 #if CONFIG_IPV6
-  int ipv6_result = udp_socket_open(&agent->udp_sockets[1], agent->net,
-                                    H2_PAL_NET_FAMILY_IPV6, 0u);
+  int ipv6_result = -1;
+  if (bind_ptr == NULL ||
+      (agent->selected_netif.ipv6.family == H2_PAL_NET_FAMILY_IPV6 &&
+       h2_pal_net_ipv6_is_non_link_local_unicast(
+           agent->selected_netif.ipv6.ip)))
+    ipv6_result = udp_socket_open_bound(&agent->udp_sockets[1], agent->net,
+                                        H2_PAL_NET_FAMILY_IPV6, 0u, bind_ptr);
   if (ret < 0 && ipv6_result < 0) {
     return ret;
   }
@@ -320,6 +342,12 @@ static int agent_turn_send_data(Agent* agent,
   return sent < 0 ? sent : len;
 }
 
+static bool agent_pair_uses_turn(const Agent* agent) {
+  return agent->turn_enabled && agent->transport_pair != NULL &&
+         (agent->ip_mode == H2_PAL_NET_IP_MODE_LEGACY ||
+          agent->transport_pair->local->type == ICE_CANDIDATE_TYPE_RELAY);
+}
+
 static int agent_send_to_peer(Agent* agent, const h2_pal_net_addr_t* peer_addr,
                               const uint8_t* buf, int len) {
   if (agent->transport_pair == NULL || len < 0) {
@@ -328,8 +356,9 @@ static int agent_send_to_peer(Agent* agent, const h2_pal_net_addr_t* peer_addr,
   if (agent->transport_pair->local->transport == ICE_TRANSPORT_TCP) {
     return ice_transport_send_packet(&agent->transport, buf, (size_t)len, 0u);
   }
-  return agent->turn_enabled ? agent_turn_send_data(agent, peer_addr, buf, len)
-                             : agent_socket_send(agent, peer_addr, buf, len);
+  return agent_pair_uses_turn(agent)
+             ? agent_turn_send_data(agent, peer_addr, buf, len)
+             : agent_socket_send(agent, peer_addr, buf, len);
 }
 
 static void agent_turn_deallocate(Agent* agent) {
@@ -377,8 +406,16 @@ static int agent_create_host_addr(Agent* agent) {
                            ICE_CANDIDATE_TYPE_HOST,
                            &agent->udp_sockets[i].bind_addr);
       // if resolve host addr, add to local candidate
-      if (ports_get_host_addr(agent->net, &ice_candidate->addr,
-                              iface_prefx[j])) {
+      int found = 1;
+      if (agent->netif != NULL && agent->ip_mode != H2_PAL_NET_IP_MODE_LEGACY) {
+        ice_candidate->addr =
+            i == 0 ? agent->selected_netif.ipv4 : agent->selected_netif.ipv6;
+        ice_candidate->addr.port = agent->udp_sockets[i].bind_addr.port;
+      } else {
+        found = ports_get_host_addr(agent->net, &ice_candidate->addr,
+                                    iface_prefx[j]);
+      }
+      if (found) {
         if (ice_candidate->addr.family == H2_PAL_NET_FAMILY_IPV6 &&
             ice_candidate->addr.scope_id != 0u) {
           continue;
@@ -426,9 +463,10 @@ static int agent_create_stun_addr(Agent* agent,
     return ret;
   }
 
-  ret = agent_socket_recv_attempts(agent, NULL, recv_msg.buf,
-                                   sizeof(recv_msg.buf),
-                                   AGENT_STUN_RECV_MAXTIMES);
+  ret = agent_socket_recv_attempts(
+      agent, NULL, recv_msg.buf, sizeof(recv_msg.buf),
+      agent->ip_mode != H2_PAL_NET_IP_MODE_LEGACY ? 60
+                                                  : AGENT_STUN_RECV_MAXTIMES);
   if (ret <= 0) {
     H2_PEER_LOGD(agent->log, "Failed to receive STUN Binding Response.");
     return ret < 0 ? ret : -1;
@@ -471,6 +509,8 @@ static int agent_create_turn_addr(Agent* agent,
   int ret = -1;
   const uint8_t requested_transport[4] = {17u, 0u, 0u, 0u};
   h2_pal_net_addr_t turn_addr;
+  const bool ipv6_only = agent->ip_mode == H2_PAL_NET_IP_MODE_IPV6_ONLY;
+  const uint8_t ipv6_family[4] = {2u, 0u, 0u, 0u};
   StunMessage send_msg;
   StunMessage recv_msg;
   memset(&recv_msg, 0, sizeof(recv_msg));
@@ -479,6 +519,9 @@ static int agent_create_turn_addr(Agent* agent,
       stun_msg_write_attr(&send_msg, STUN_ATTR_TYPE_REQUESTED_TRANSPORT,
                           sizeof(requested_transport),
                           requested_transport) != 0 ||
+      (ipv6_only &&
+       stun_msg_write_attr(&send_msg, STUN_ATTR_TYPE_REQUESTED_ADDRESS_FAMILY,
+                           sizeof(ipv6_family), ipv6_family) != 0) ||
       stun_msg_write_attr(&send_msg, STUN_ATTR_TYPE_USERNAME,
                           (uint16_t)strlen(username), username) != 0) {
     return -1;
@@ -510,6 +553,9 @@ static int agent_create_turn_addr(Agent* agent,
         stun_msg_write_attr(&send_msg, STUN_ATTR_TYPE_REQUESTED_TRANSPORT,
                             sizeof(requested_transport),
                             requested_transport) != 0 ||
+        (ipv6_only &&
+         stun_msg_write_attr(&send_msg, STUN_ATTR_TYPE_REQUESTED_ADDRESS_FAMILY,
+                             sizeof(ipv6_family), ipv6_family) != 0) ||
         stun_msg_write_attr(&send_msg, STUN_ATTR_TYPE_USERNAME,
                             (uint16_t)strlen(username), username) != 0 ||
         stun_msg_write_attr(&send_msg, STUN_ATTR_TYPE_NONCE,
@@ -564,6 +610,10 @@ static int agent_create_turn_addr(Agent* agent,
            credential);
   agent->turn_enabled = 1;
   agent->turn_permission_created = 0;
+  if (ipv6_only && turn_addr.family != H2_PAL_NET_FAMILY_IPV6) {
+    agent_turn_deallocate(agent);
+    return -1;
+  }
   uint64_t now_ms = 0u;
   if (agent_now_ms(agent, &now_ms) != 0) {
     agent->turn_enabled = 0;
@@ -641,11 +691,14 @@ int agent_gather_candidate(Agent* agent, const char* urls, const char* username,
   if (lookup != H2_PAL_OK || servers.count > H2_PAL_NET_ADDR_MAX) {
     return -1;
   }
+  const bool stun = strncmp(urls, "stun:", 5u) == 0;
+  unsigned gathered = 0u;
   for (size_t i = 0u; i < servers.count; ++i) {
     resolved_addr = servers.addrs[i];
     size_t socket_index =
         resolved_addr.family == H2_PAL_NET_FAMILY_IPV6 ? 1u : 0u;
-    if (agent->udp_sockets[socket_index].fd < 0) {
+    if (agent->udp_sockets[socket_index].fd < 0 ||
+        (gathered & (1u << socket_index)) != 0u) {
       continue;
     }
     resolved_addr.port = (uint16_t)port;
@@ -653,12 +706,13 @@ int agent_gather_candidate(Agent* agent, const char* urls, const char* username,
     H2_PEER_LOGI(agent->log, "Resolved stun/turn server %s:%d", addr_string,
                  port);
 
-    if (strncmp(urls, "stun:", 5) == 0) {
+    if (stun) {
       H2_PEER_LOGD(agent->log, "Create stun addr");
       if (agent_create_stun_addr(agent, &resolved_addr) >= 0) {
-        return 0;
+        if (agent->ip_mode == H2_PAL_NET_IP_MODE_LEGACY) return 0;
+        gathered |= 1u << socket_index;
       }
-    } else if (strncmp(urls, "turn:", 5) == 0) {
+    } else {
       H2_PEER_LOGD(agent->log, "Create turn addr");
       if (agent_create_turn_addr(agent, &resolved_addr, username, credential) >=
           0) {
@@ -666,7 +720,7 @@ int agent_gather_candidate(Agent* agent, const char* urls, const char* username,
       }
     }
   }
-  return -1;
+  return gathered != 0u ? 0 : -1;
 }
 
 void agent_create_ice_credential(Agent* agent) {
@@ -701,10 +755,8 @@ int agent_send(Agent* agent, const uint8_t* buf, int len) {
         agent != NULL && agent->transport_pair == agent->nominated_pair);
     return -1;
   }
-  /* TURN/UDP is an existing transport policy: once configured, all UDP peer
-   * traffic uses the allocation even when the active checklist entry points
-   * at a host candidate.  TCP candidates remain direct; TURN/TCP is outside
-   * this backend's contract. */
+  /* A relay pair uses the allocation. The legacy checklist also sends its
+   * direct UDP checks through TURN when an allocation is present. */
   int result =
       agent_send_to_peer(agent, &agent->nominated_pair->remote->addr, buf, len);
   if (result < 0 && result != H2_PAL_ERR_WOULD_BLOCK) {
@@ -825,7 +877,8 @@ void agent_process_stun_response(Agent* agent, StunMessage* stun_msg) {
 
 int agent_async_receive_supported(const Agent* agent) {
   return agent != NULL && agent->transport_pair != NULL &&
-         agent->transport.protocol == ICE_TRANSPORT_UDP && !agent->turn_enabled;
+         agent->transport.protocol == ICE_TRANSPORT_UDP &&
+         !agent_pair_uses_turn(agent);
 }
 
 int agent_recv_raw(Agent* agent, h2_pal_net_addr_t* addr, uint8_t* buf, int len,
@@ -851,7 +904,8 @@ int agent_process_received(Agent* agent, h2_pal_net_addr_t* addr, uint8_t* buf,
     if (stun_parse_msg_buf(&stun_msg) != 0) {
       return -1;
     }
-    if (agent->turn_enabled && stun_msg.stunclass == STUN_CLASS_INDICATION &&
+    if (agent_pair_uses_turn(agent) &&
+        stun_msg.stunclass == STUN_CLASS_INDICATION &&
         stun_msg.stunmethod == STUN_METHOD_DATA &&
         stun_msg.data_len <= (size_t)len) {
       if (!h2_peer_net_addr_family_is_valid(stun_msg.peer_addr.family)) {
@@ -870,6 +924,10 @@ int agent_process_received(Agent* agent, h2_pal_net_addr_t* addr, uint8_t* buf,
         return -1;
       }
     }
+    if (agent->ip_mode != H2_PAL_NET_IP_MODE_LEGACY &&
+        agent->nominated_pair != NULL &&
+        !agent_addr_equal(addr, &agent->nominated_pair->remote->addr))
+      return 0;
     switch (stun_msg.stunclass) {
       case STUN_CLASS_REQUEST:
         agent_process_stun_request(agent, &stun_msg, addr);
@@ -893,9 +951,10 @@ int agent_process_received(Agent* agent, h2_pal_net_addr_t* addr, uint8_t* buf,
 int agent_recv(Agent* agent, uint8_t* buf, int len, uint32_t timeout_ms) {
   int ret = -1;
   h2_pal_net_addr_t addr;
-  if (agent_turn_maintain(agent) != 0) {
+  if ((agent->ip_mode == H2_PAL_NET_IP_MODE_LEGACY ||
+       agent_pair_uses_turn(agent)) &&
+      agent_turn_maintain(agent) != 0)
     return -1;
-  }
   if (agent->transport_pair != NULL) {
     int flush_result = ice_transport_flush(&agent->transport, 0u);
     if (flush_result != H2_PAL_OK && flush_result != H2_PAL_ERR_WOULD_BLOCK &&
@@ -1151,7 +1210,15 @@ int agent_connectivity_check(Agent* agent, uint32_t timeout_ms) {
 
   memset(&msg, 0, sizeof(msg));
 
-  if (agent->nominated_pair->conncheck % AGENT_CONNCHECK_PERIOD == 0) {
+  bool send_check =
+      agent->nominated_pair->conncheck % AGENT_CONNCHECK_PERIOD == 0;
+  if (agent->pair_check_ms != 0u) {
+    uint64_t now_ms = 0u;
+    send_check =
+        agent_now_ms(agent, &now_ms) == 0 && now_ms >= agent->next_check_ms;
+    if (send_check) agent->next_check_ms = now_ms + 125u;
+  }
+  if (send_check) {
     h2_peer_net_addr_format(&agent->nominated_pair->remote->addr, addr_string,
                             sizeof(addr_string));
     H2_PEER_LOGD(agent->log, "send binding request to remote ip: %s, port: %d",
@@ -1224,7 +1291,12 @@ static int agent_begin_candidate_pair(Agent* agent, IceCandidatePair* pair,
     result = ice_transport_init_tcp(&agent->transport, agent->net, &source_addr,
                                     &pair->remote->addr, timeout_ms);
   } else {
-    UdpSocket* socket = pair->local->addr.family == H2_PAL_NET_FAMILY_IPV6
+    const h2_pal_net_family_t family =
+        agent->ip_mode != H2_PAL_NET_IP_MODE_LEGACY &&
+                pair->local->type == ICE_CANDIDATE_TYPE_RELAY
+            ? agent->turn_server_addr.family
+            : pair->local->addr.family;
+    UdpSocket* socket = family == H2_PAL_NET_FAMILY_IPV6
                             ? &agent->udp_sockets[1]
                             : &agent->udp_sockets[0];
     ice_transport_init_udp(&agent->transport, socket, &pair->remote->addr);
@@ -1243,17 +1315,94 @@ static int agent_begin_candidate_pair(Agent* agent, IceCandidatePair* pair,
   return 0;
 }
 
+static bool agent_pair_class_equal(const IceCandidatePair* a,
+                                   const IceCandidatePair* b) {
+  return a->local->type == b->local->type &&
+         a->remote->type == b->remote->type &&
+         a->local->transport == b->local->transport;
+}
+
+static IceCandidatePair* agent_preferred_pair(Agent* agent,
+                                              IceCandidatePair* first) {
+  if (agent->ip_mode != H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST) return first;
+  if (first->local->addr.family == H2_PAL_NET_FAMILY_IPV4) {
+    if (agent->nominated_pair != NULL &&
+        agent->nominated_pair->state == ICE_CANDIDATE_STATE_FAILED &&
+        agent->pair_check_ms != 0u &&
+        agent_pair_class_equal(first, agent->nominated_pair)) {
+      for (int i = 0; i < agent->candidate_pairs_num; ++i) {
+        IceCandidatePair* pair = &agent->candidate_pairs[i];
+        if (pair->state == ICE_CANDIDATE_STATE_FROZEN &&
+            pair->local->addr.family == H2_PAL_NET_FAMILY_IPV6 &&
+            agent_pair_class_equal(first, pair))
+          return pair;
+      }
+    }
+    return first;
+  }
+  for (int i = 0; i < agent->candidate_pairs_num; ++i) {
+    IceCandidatePair* pair = &agent->candidate_pairs[i];
+    if (pair->local->addr.family != H2_PAL_NET_FAMILY_IPV4 ||
+        !agent_pair_class_equal(first, pair))
+      continue;
+    /* An earlier IPv4 timeout already bought this candidate class a head start.
+     */
+    if (pair->state == ICE_CANDIDATE_STATE_FAILED && pair->conncheck != 0)
+      return first;
+    if (pair->state == ICE_CANDIDATE_STATE_FROZEN) return pair;
+  }
+  return first;
+}
+
+static uint32_t agent_pair_check_budget(const Agent* agent,
+                                        const IceCandidatePair* preferred) {
+  if (agent->ip_mode != H2_PAL_NET_IP_MODE_DUAL_IPV4_FIRST ||
+      preferred->local->addr.family != H2_PAL_NET_FAMILY_IPV4)
+    return 0u;
+  for (int i = 0; i < agent->candidate_pairs_num; ++i) {
+    const IceCandidatePair* pair = &agent->candidate_pairs[i];
+    if (pair->state == ICE_CANDIDATE_STATE_FROZEN &&
+        pair->local->addr.family == H2_PAL_NET_FAMILY_IPV6 &&
+        agent_pair_class_equal(preferred, pair))
+      return AGENT_PREFERRED_CHECK_MS;
+  }
+  return 0u;
+}
+
 int agent_select_candidate_pair(Agent* agent, uint32_t timeout_ms) {
+  IceCandidatePair* active = agent->nominated_pair;
+  if (agent->ip_mode != H2_PAL_NET_IP_MODE_LEGACY && active != NULL) {
+    if (active->state == ICE_CANDIDATE_STATE_SUCCEEDED) {
+      agent->selected_pair = active;
+      return 0;
+    }
+    if (active->state == ICE_CANDIDATE_STATE_INPROGRESS) {
+      active->conncheck++;
+      uint64_t now_ms = 0u;
+      const uint32_t budget = agent->pair_check_ms != 0u
+                                  ? agent->pair_check_ms
+                                  : AGENT_CONNCHECK_TIMEOUT_MS;
+      if (agent_now_ms(agent, &now_ms) == 0 &&
+          now_ms >= agent->ice_activity_time_ms &&
+          now_ms - agent->ice_activity_time_ms < budget)
+        return 0;
+      active->state = ICE_CANDIDATE_STATE_FAILED;
+      ice_transport_close(&agent->transport);
+      agent->transport_pair = NULL;
+    }
+  }
   int i;
   for (i = 0; i < agent->candidate_pairs_num; i++) {
     if (agent->candidate_pairs[i].state == ICE_CANDIDATE_STATE_FROZEN) {
-      // nominate this pair
-      agent->nominated_pair = &agent->candidate_pairs[i];
-      agent->candidate_pairs[i].conncheck = 0;
-      agent->candidate_pairs[i].state = ICE_CANDIDATE_STATE_INPROGRESS;
-      if (agent_begin_candidate_pair(agent, &agent->candidate_pairs[i],
-                                     timeout_ms) != 0) {
-        agent->candidate_pairs[i].state = ICE_CANDIDATE_STATE_FAILED;
+      IceCandidatePair* pair =
+          agent_preferred_pair(agent, &agent->candidate_pairs[i]);
+      agent->pair_check_ms = agent_pair_check_budget(agent, pair);
+      agent->next_check_ms = 0u;
+      agent->nominated_pair = pair;
+      pair->conncheck = 0;
+      pair->state = ICE_CANDIDATE_STATE_INPROGRESS;
+      if (agent_begin_candidate_pair(agent, pair, timeout_ms) != 0) {
+        pair->state = ICE_CANDIDATE_STATE_FAILED;
         return 0;
       }
       return 0;

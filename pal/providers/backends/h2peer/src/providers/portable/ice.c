@@ -242,7 +242,15 @@ IceCandidateParseResult ice_candidate_from_description(
       candidate->tcp_type != ICE_TCP_TYPE_PASSIVE) {
     return ICE_CANDIDATE_PARSE_UNSUPPORTED;
   }
-  if (ports_resolve_addr(net, tokens[4], &candidate->addr) != 0) {
+  if (h2_pal_net_get_ip_mode(net) == H2_PAL_NET_IP_MODE_IPV6_ONLY) {
+    h2_pal_net_addr_list_t addresses;
+    if (h2_pal_net_resolve_all(net, tokens[4], H2_PAL_NET_FAMILY_IPV6,
+                               &addresses) != H2_PAL_OK ||
+        addresses.count == 0u ||
+        addresses.addrs[0].family != H2_PAL_NET_FAMILY_IPV6)
+      return ICE_CANDIDATE_PARSE_UNSUPPORTED;
+    candidate->addr = addresses.addrs[0];
+  } else if (ports_resolve_addr(net, tokens[4], &candidate->addr) != 0) {
     return ICE_CANDIDATE_PARSE_INVALID;
   }
   if (!h2_peer_net_addr_family_is_valid(candidate->addr.family)) {
