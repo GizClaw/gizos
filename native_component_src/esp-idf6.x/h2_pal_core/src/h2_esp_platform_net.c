@@ -1779,15 +1779,29 @@ static h2_pal_result_t esp_net_icmp_echo(
     void* user, const h2_pal_net_addr_t* addr, const h2_pal_net_bind_t* bind,
     uint32_t timeout_ms, h2_pal_net_icmp_echo_result_t* out_result) {
   (void)user;
-  if (addr == NULL || addr->family != H2_PAL_NET_FAMILY_IPV4 ||
-      timeout_ms == 0u || out_result == NULL) {
+  if (addr == NULL || timeout_ms == 0u || out_result == NULL ||
+      (addr->family != H2_PAL_NET_FAMILY_IPV4 &&
+       addr->family != H2_PAL_NET_FAMILY_IPV6)) {
     return H2_PAL_ERR_INVALID_ARG;
   }
-  if (bind != NULL && bind->type != H2_PAL_NET_BIND_DEFAULT) {
+  memset(out_result, 0, sizeof(*out_result));
+  if (addr->family == H2_PAL_NET_FAMILY_IPV6 &&
+      (!LWIP_IPV6 || !h2_pal_net_ipv6_is_non_link_local_unicast(addr->ip) ||
+       addr->scope_id != 0u)) {
     return H2_PAL_ERR_UNSUPPORTED;
   }
-
-  memset(out_result, 0, sizeof(*out_result));
+  uint32_t interface_index = 0u;
+  if (bind != NULL && bind->type != H2_PAL_NET_BIND_DEFAULT) {
+    if (bind->type != H2_PAL_NET_BIND_NETIF) return H2_PAL_ERR_UNSUPPORTED;
+    if (bind->netif == NULL) return H2_PAL_ERR_INVALID_ARG;
+    h2_pal_netif_status_t status = {0};
+    const h2_pal_result_t rc = h2_pal_netif_get_status(
+        h2_esp_platform_netif_api(), bind->netif, &status);
+    if (rc == H2_PAL_ERR_NOT_FOUND) return H2_PAL_ERR_UNAVAILABLE;
+    if (rc != H2_PAL_OK) return rc;
+    interface_index = status.ref.id;
+    if (interface_index == 0u) return H2_PAL_ERR_UNAVAILABLE;
+  }
   esp_net_ping_context_t context = {
       .done = xSemaphoreCreateBinary(),
   };
@@ -1799,8 +1813,17 @@ static h2_pal_result_t esp_net_icmp_echo(
   config.count = 1u;
   config.timeout_ms = timeout_ms;
   config.interval_ms = 0u;
-  config.target_addr.type = IPADDR_TYPE_V4;
-  memcpy(&config.target_addr.u_addr.ip4.addr, addr->ip, 4u);
+  config.interface = interface_index;
+#if LWIP_IPV6
+  if (addr->family == H2_PAL_NET_FAMILY_IPV6) {
+    IP_SET_TYPE_VAL(config.target_addr, IPADDR_TYPE_V6);
+    memcpy(ip_2_ip6(&config.target_addr)->addr, addr->ip, 16u);
+  } else
+#endif
+  {
+    IP_SET_TYPE_VAL(config.target_addr, IPADDR_TYPE_V4);
+    memcpy(&ip_2_ip4(&config.target_addr)->addr, addr->ip, 4u);
+  }
   const esp_ping_callbacks_t callbacks = {
       .on_ping_success = esp_net_ping_success,
       .on_ping_timeout = esp_net_ping_timeout,

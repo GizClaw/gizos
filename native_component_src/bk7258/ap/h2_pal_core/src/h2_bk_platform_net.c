@@ -16,6 +16,7 @@
 #include <components/netif.h>
 #include <driver/aon_rtc.h>
 #include <lwip/inet.h>
+#include <lwip/inet_chksum.h>
 #include <lwip/netdb.h>
 #include <lwip/sockets.h>
 #include <mbedtls/ssl.h>
@@ -1759,6 +1760,100 @@ static h2_pal_result_t bk_net_tls_wrap(void* user,
   return rc;
 }
 
+static bool bk_net_echo_reply(const uint8_t* bytes, size_t size,
+                              const h2_pal_net_addr_t* target,
+                              const h2_pal_net_addr_t* source,
+                              const uint8_t request[8]) {
+  const bool ipv6 = target->family == H2_PAL_NET_FAMILY_IPV6;
+  if (source->family != target->family ||
+      memcmp(source->ip, target->ip, ipv6 ? 16u : 4u) != 0 ||
+      size < (ipv6 ? 40u : 20u) + 8u || (bytes[0] >> 4) != (ipv6 ? 6u : 4u))
+    return false;
+  /* Both lwIP raw socket families include the IP header. The remote Echo
+   * Reply must return our eight-byte request, after any IP options. */
+  const size_t ip_size = ipv6 ? 40u + ((size_t)bytes[4] << 8) + bytes[5]
+                              : ((size_t)bytes[2] << 8) + bytes[3];
+  if (ip_size != size ||
+      (!ipv6 && ((size_t)(bytes[0] & 0x0fu) * 4u + 8u != size)))
+    return false;
+  const uint8_t* echo = bytes + size - 8u;
+  return echo[0] == (ipv6 ? 129u : 0u) && echo[1] == 0u &&
+         memcmp(echo + 4u, request + 4u, 4u) == 0;
+}
+
+static h2_pal_result_t bk_net_icmp_echo(
+    void* user, const h2_pal_net_addr_t* addr, const h2_pal_net_bind_t* bind,
+    uint32_t timeout_ms, h2_pal_net_icmp_echo_result_t* out_result) {
+  (void)user;
+  if (addr == NULL || timeout_ms == 0u || out_result == NULL)
+    return H2_PAL_ERR_INVALID_ARG;
+  *out_result = (h2_pal_net_icmp_echo_result_t){0};
+  const bool bound = bind != NULL && bind->type != H2_PAL_NET_BIND_DEFAULT;
+  if (bound && bind->type != H2_PAL_NET_BIND_NETIF)
+    return H2_PAL_ERR_UNSUPPORTED;
+  struct sockaddr_storage destination;
+  socklen_t destination_len = 0u;
+  int rc = h2_bk_net_to_sockaddr(addr, &destination, &destination_len);
+  if (rc != H2_PAL_OK) return rc;
+  const bool ipv6 = addr->family == H2_PAL_NET_FAMILY_IPV6;
+  uint8_t packet[8] = {ipv6 ? 128u : 8u};
+  rc = h2_pal_crypto_random(h2_bk_platform_crypto_api(), packet + 4u, 4u);
+  if (rc != H2_PAL_OK) return rc;
+  if (!ipv6) {
+    const uint16_t checksum = inet_chksum(packet, sizeof(packet));
+    memcpy(packet + 2u, &checksum, sizeof(checksum));
+  }
+  /* lwIP writes the ICMPv6 pseudo-header checksum for raw ICMPv6 sockets. */
+  int protocol = IPPROTO_ICMP;
+#if LWIP_IPV6
+  if (ipv6) protocol = IPPROTO_ICMPV6;
+#endif
+  const int fd = socket(h2_bk_net_family(addr->family), SOCK_RAW, protocol);
+  if (fd < 0) return H2_PAL_ERR_IO;
+  const uint64_t started = bk_net_now_ms();
+  const uint64_t deadline = started + timeout_ms;
+  if (bound) {
+    rc = bk_net_bind_interface(fd, bind->netif);
+    if (rc == H2_PAL_ERR_NOT_FOUND) rc = H2_PAL_ERR_UNAVAILABLE;
+    if (rc != H2_PAL_OK) goto done;
+  }
+  if (sendto(fd, packet, sizeof(packet), MSG_DONTWAIT,
+             (struct sockaddr*)&destination,
+             destination_len) != (int)sizeof(packet)) {
+    rc = errno == ENETUNREACH || errno == EHOSTUNREACH ? H2_PAL_ERR_UNAVAILABLE
+                                                       : H2_PAL_ERR_IO;
+    goto done;
+  }
+  out_result->transmitted = 1u;
+  for (;;) {
+    const uint32_t remaining = bk_net_timeout_remaining_ms(deadline);
+    rc = remaining != 0u ? wait_fd(fd, 0, remaining) : H2_PAL_ERR_TIMEOUT;
+    if (rc == H2_PAL_ERR_WOULD_BLOCK) continue;
+    if (rc != H2_PAL_OK) break;
+    uint8_t reply[128];
+    struct sockaddr_storage sender;
+    socklen_t sender_len = sizeof(sender);
+    const int count = recvfrom(fd, reply, sizeof(reply), MSG_DONTWAIT,
+                               (struct sockaddr*)&sender, &sender_len);
+    if (count < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+      rc = H2_PAL_ERR_IO;
+      break;
+    }
+    h2_pal_net_addr_t source = {0};
+    if (h2_bk_net_from_sockaddr((struct sockaddr*)&sender, &source) ==
+            H2_PAL_OK &&
+        bk_net_echo_reply(reply, (size_t)count, addr, &source, packet)) {
+      out_result->received = 1u;
+      break;
+    }
+  }
+  out_result->elapsed_ms = (uint32_t)(bk_net_now_ms() - started);
+done:
+  closesocket(fd);
+  return rc;
+}
+
 const h2_pal_net_api_t* h2_bk_platform_net_api(void) {
   bk_net_tls_init();
   static const h2_pal_net_vtable_t vtable = {
@@ -1771,6 +1866,7 @@ const h2_pal_net_api_t* h2_bk_platform_net_api(void) {
       .resolve_poll = bk_net_resolve_poll,
       .resolve_close = bk_net_resolve_close,
       .get_host_addr = bk_net_get_host_addr,
+      .icmp_echo = bk_net_icmp_echo,
       .udp_open = bk_net_udp_open,
       .udp_open_bound = bk_net_udp_open_bound,
       .udp_sendto = bk_net_udp_sendto,
