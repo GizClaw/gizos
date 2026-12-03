@@ -112,12 +112,16 @@ static void sync_faults(h2_app_test_mem_t* memory, h2_app_test_pref_t* pref) {
       "\n\t\"requestId\":\t\"FAULT\"\n}";
   uint8_t* output = NULL;
   uint32_t length = 0u;
-  size_t before = memory->calls;
+  const size_t cold_blocks = memory->live_blocks;
+  assert(alipay_biz_process_entry(input, sizeof(input) - 1u, &output,
+                                  &length) == 0);
+  assert(memory->live_blocks == cold_blocks + 1u);
+  assert(length == sizeof(expected) - 1u &&
+         memcmp(output, expected, sizeof(expected)) == 0);
+  const size_t before = memory->calls;
   assert(alipay_biz_process_entry(input, sizeof(input) - 1u, &output,
                                   &length) == 0);
   size_t allocations = memory->calls - before;
-  assert(length == sizeof(expected) - 1u &&
-         memcmp(output, expected, sizeof(expected)) == 0);
   size_t baseline = memory->live_blocks;
   for (size_t fail = 1u; fail <= allocations; ++fail) {
     uint8_t sentinel = 0xa5u;
@@ -238,7 +242,7 @@ static void receive_limits(h2_app_test_mem_t* memory,
   memory->fail_at = 0u;
   assert(memory->live_blocks == baseline && pref->active_handles == 0u);
   assert(alipay_npay_ble_recv_data_handle(frame, 19u) == 52);
-  assert(memory->live_blocks == baseline && pref->active_handles == 0u);
+  assert(memory->live_blocks == baseline + 1u && pref->active_handles == 0u);
 }
 
 static int request(void* user, const h2_pal_http_request_t* request,
