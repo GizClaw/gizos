@@ -217,9 +217,11 @@ done:
   return rc;
 }
 
+enum { BALANCE_TEXT_CAPACITY = 20 };
+
 static int balance_response(const h2_alipay_client_config_t* config,
                             client_workspace_t* workspace, size_t length,
-                            char bitmap[32][14]) {
+                            char text[BALANCE_TEXT_CAPACITY]) {
   yyjson_doc* document = NULL;
   int rc = read_response(config, workspace, length, &document);
   if (rc != H2_PAL_OK) goto done;
@@ -228,22 +230,21 @@ static int balance_response(const h2_alipay_client_config_t* config,
   yyjson_val* amount = yyjson_obj_get(data, "balance");
   if (!yyjson_is_true(yyjson_obj_get(root, "success")) ||
       !yyjson_is_obj(data) || !yyjson_is_str(amount) ||
-      yyjson_get_len(amount) >= 20u ||
+      yyjson_get_len(amount) >= BALANCE_TEXT_CAPACITY ||
       strlen(yyjson_get_str(amount)) != yyjson_get_len(amount)) {
     rc = H2_PAL_ERR_FORMAT;
     goto done;
   }
-  memset(bitmap, 0, 4u);
-  h2_alipay_amount_bitmap(yyjson_get_str(amount), bitmap);
+  memcpy(text, yyjson_get_str(amount), yyjson_get_len(amount) + 1u);
 done:
   yyjson_doc_free(document);
   return rc;
 }
 
-h2_pal_result_t h2_alipay_client_get_balance_bitmap(
-    const h2_alipay_client_config_t* config, char bitmap[32][14],
-    h2_alipay_client_result_t* out) {
-  if (bitmap == NULL || out == NULL) return H2_PAL_ERR_INVALID_ARG;
+static h2_pal_result_t get_balance(const h2_alipay_client_config_t* config,
+                                   char text[BALANCE_TEXT_CAPACITY],
+                                   h2_alipay_client_result_t* out) {
+  if (out == NULL) return H2_PAL_ERR_INVALID_ARG;
   memset(out, 0, sizeof(*out));
   out->rpc_status = -1;
   int rc = h2_alipay_client_validate_config(config);
@@ -269,11 +270,57 @@ h2_pal_result_t h2_alipay_client_get_balance_bitmap(
   out->stage = H2_ALIPAY_CLIENT_QUERY_BALANCE;
   size_t length = 0u;
   rc = remote_request(config, workspace, binding, out, true, &length);
-  if (rc == H2_PAL_OK) rc = balance_response(config, workspace, length, bitmap);
+  if (rc == H2_PAL_OK) rc = balance_response(config, workspace, length, text);
 done:
   if (binding != NULL) h2_alipay_client_wipe(binding, sizeof(*binding));
   if (workspace != NULL) h2_alipay_client_wipe(workspace, sizeof(*workspace));
   h2_pal_mem_free(config->mem, binding);
   h2_pal_mem_free(config->mem, workspace);
+  return rc;
+}
+
+h2_pal_result_t h2_alipay_client_get_balance_bitmap(
+    const h2_alipay_client_config_t* config, char bitmap[32][14],
+    h2_alipay_client_result_t* out) {
+  if (bitmap == NULL) return H2_PAL_ERR_INVALID_ARG;
+  char text[BALANCE_TEXT_CAPACITY];
+  const h2_pal_result_t rc = get_balance(config, text, out);
+  if (rc == H2_PAL_OK) {
+    memset(bitmap, 0, 4u);
+    h2_alipay_amount_bitmap(text, bitmap);
+  }
+  h2_alipay_client_wipe(text, sizeof(text));
+  return rc;
+}
+
+static bool parse_balance_fen(const char* text, uint64_t* amount_fen) {
+  if (*text < '0' || *text > '9') return false;
+  uint64_t yuan = 0u;
+  do {
+    const uint32_t digit = (uint32_t)(*text++ - '0');
+    if (yuan > (UINT64_MAX / 100u - digit) / 10u) return false;
+    yuan = yuan * 10u + digit;
+  } while (*text >= '0' && *text <= '9');
+  uint32_t fraction = 0u;
+  if (*text == '.') {
+    ++text;
+    if (*text < '0' || *text > '9') return false;
+    fraction = 10u * (uint32_t)(*text++ - '0');
+    if (*text >= '0' && *text <= '9') fraction += (uint32_t)(*text++ - '0');
+  }
+  if (*text != '\0' || yuan > (UINT64_MAX - fraction) / 100u) return false;
+  *amount_fen = yuan * 100u + fraction;
+  return true;
+}
+
+h2_pal_result_t h2_alipay_client_get_balance_fen(
+    const h2_alipay_client_config_t* config, uint64_t* amount_fen,
+    h2_alipay_client_result_t* out) {
+  if (amount_fen == NULL) return H2_PAL_ERR_INVALID_ARG;
+  char text[BALANCE_TEXT_CAPACITY];
+  h2_pal_result_t rc = get_balance(config, text, out);
+  if (rc == H2_PAL_OK && !parse_balance_fen(text, amount_fen))
+    rc = H2_PAL_ERR_FORMAT;
+  h2_alipay_client_wipe(text, sizeof(text));
   return rc;
 }

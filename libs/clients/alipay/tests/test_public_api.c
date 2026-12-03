@@ -519,6 +519,33 @@ int main(void) {
   assert(alipay_query_remote_bind_status(&remote_status) == ALIPAY_RV_OK);
   size_t allocation_count = mem.calls - allocation_start;
   assert(remote_status == REMOTE_STATUS_BIND && alipay_get_binding_status());
+  {
+    const struct {
+      const char* response;
+      h2_pal_result_t rc;
+      uint64_t fen;
+    } cases[] = {
+        {"{\"success\":true,\"changeCodeVo\":{\"balance\":\"2988.00\"}}",
+         H2_PAL_OK, 298800u},
+        {"{\"success\":true,\"changeCodeVo\":{\"balance\":\"0\"}}", H2_PAL_OK,
+         0u},
+        {"{\"success\":true,\"changeCodeVo\":{\"balance\":\"1.2\"}}", H2_PAL_OK,
+         120u},
+        {"{\"success\":true,\"changeCodeVo\":{\"balance\":\"1.001\"}}",
+         H2_PAL_ERR_FORMAT, 42u},
+        {"{\"success\":true,\"changeCodeVo\":{\"balance\":\"184467440737095517\"}}",
+         H2_PAL_ERR_FORMAT, 42u},
+    };
+    for (size_t index = 0u; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+      uint64_t fen = 42u;
+      h2_alipay_client_result_t result;
+      fixture.remote_response = cases[index].response;
+      assert(h2_alipay_client_get_balance_fen(&config, &fen, &result) ==
+             cases[index].rc);
+      assert(fen == cases[index].fen && result.requests == 1u);
+    }
+    fixture.remote_response = "{\"watchBindStatus\":\"BINDED\"}";
+  }
   for (size_t offset = 1u; offset <= allocation_count; ++offset) {
     mem.fail_at = mem.calls + offset;
     int rc = alipay_query_remote_bind_status(&remote_status);
