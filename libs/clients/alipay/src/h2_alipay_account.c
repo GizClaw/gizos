@@ -217,7 +217,8 @@ done:
   return rc;
 }
 
-enum { BALANCE_TEXT_CAPACITY = 20 };
+/* UINT64_MAX fen needs 18 yuan digits, a dot, two fen digits and a NUL. */
+enum { BALANCE_TEXT_CAPACITY = 22 };
 
 static int balance_response(const h2_alipay_client_config_t* config,
                             client_workspace_t* workspace, size_t length,
