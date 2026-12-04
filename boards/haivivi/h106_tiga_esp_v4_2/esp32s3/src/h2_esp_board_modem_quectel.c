@@ -1156,7 +1156,6 @@ static void tiga_modem_ppp_ip_handler_locked(void* arg, esp_event_base_t base,
     tiga_modem_post_event(H2_PAL_SYSTEM_EVENT_TYPE_MODEM_DATA_OPENED,
                           &s_modem.data_status, sizeof(s_modem.data_status));
   } else if (event_id == IP_EVENT_PPP_LOST_IP) {
-    h2_atomic_store(&s_ppp_ip6_ready, false);
     if (s_ppp_events != NULL) {
       xEventGroupClearBits(s_ppp_events, H2_TIGA_ESP_MODEM_PPP_GOT_IP_BIT);
       xEventGroupSetBits(s_ppp_events, H2_TIGA_ESP_MODEM_PPP_STOPPED_BIT);
