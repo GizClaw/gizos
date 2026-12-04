@@ -18,9 +18,9 @@ static int apn_token_valid(const char* value) {
 static h2_pal_result_t h2_quectel_modem_set_apn_impl(
     h2_pal_modem_t* platform, const h2_pal_modem_apn_config_t* config,
     h2_quectel_pdp_type_t pdp_type) {
-  static const char* const protocols[] = {NULL, "IP", "IPV6", "IPV4V6"};
   h2_quectel_modem_t* modem = h2_quectel_from_platform(platform);
-  if (pdp_type < H2_QUECTEL_PDP_IPV4 || pdp_type > H2_QUECTEL_PDP_DUAL_STACK ||
+  if ((pdp_type != H2_QUECTEL_PDP_IPV4 &&
+       pdp_type != H2_QUECTEL_PDP_DUAL_STACK) ||
       modem == NULL || config == NULL || config->apn[0] == '\0' ||
       !apn_token_valid(config->apn) || !apn_token_valid(config->username) ||
       !apn_token_valid(config->password)) {
@@ -31,8 +31,10 @@ static h2_pal_result_t h2_quectel_modem_set_apn_impl(
     return rc;
   }
   char cmd[H2_QUECTEL_LINE_MAX];
-  int n = snprintf(cmd, sizeof(cmd), "AT+CGDCONT=1,\"%s\",\"%s\"",
-                   protocols[pdp_type], config->apn);
+  const char* protocol =
+      pdp_type == H2_QUECTEL_PDP_DUAL_STACK ? "IPV4V6" : "IP";
+  int n = snprintf(cmd, sizeof(cmd), "AT+CGDCONT=1,\"%s\",\"%s\"", protocol,
+                   config->apn);
   if (n <= 0 || (size_t)n >= sizeof(cmd)) {
     return H2_PAL_ERR_INVALID_ARG;
   }

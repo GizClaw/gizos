@@ -1187,8 +1187,6 @@ static void test_pdp_type_commands(void) {
   pdp_fixture_t rows[] = {
       {"AT+CGDCONT=1,\"IP\",\"internet\"",
        "AT+QICSGP=1,1,\"internet\",\"user\",\"pw\",1", 0u},
-      {"AT+CGDCONT=1,\"IPV6\",\"internet\"",
-       "AT+QICSGP=1,2,\"internet\",\"user\",\"pw\",1", 0u},
       {"AT+CGDCONT=1,\"IPV4V6\",\"internet\"",
        "AT+QICSGP=1,3,\"internet\",\"user\",\"pw\",1", 0u},
   };
@@ -1200,8 +1198,8 @@ static void test_pdp_type_commands(void) {
     assert(h2_quectel_modem_init(&modem, &config) == H2_PAL_OK);
     const h2_pal_result_t rc =
         i == 0u ? h2_quectel_modem_set_apn(&modem.platform, &apn)
-                : h2_quectel_modem_set_apn_with_pdp(
-                      &modem.platform, &apn, (h2_quectel_pdp_type_t)(i + 1u));
+                : h2_quectel_modem_set_apn_with_pdp(&modem.platform, &apn,
+                                                    H2_QUECTEL_PDP_DUAL_STACK);
     assert(rc == H2_PAL_OK && rows[i].writes == 2u);
     assert(h2_quectel_modem_deinit(&modem) == H2_PAL_OK);
   }
