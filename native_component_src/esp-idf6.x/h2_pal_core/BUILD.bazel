@@ -164,6 +164,22 @@ py_test(
     }),
 )
 
+py_test(
+    name = "net_echo_reply_test",
+    srcs = ["tests/test_h2_esp_net_echo_reply.py"],
+    data = [
+        "src/h2_esp_platform_net.c",
+        "//pal:pal_header_files",
+    ],
+    legacy_create_init = False,
+    main = "tests/test_h2_esp_net_echo_reply.py",
+    target_compatible_with = select({
+        "//tools/bazel/platforms:host_linux_target_linux": [],
+        "//tools/bazel/platforms:host_macos_target_macos": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
 firmware_native_component(
     name = "h2_pal_core",
     srcs = [
