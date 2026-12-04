@@ -207,6 +207,7 @@ typedef struct h2_pal_net_vtable {
   /** Blocking lookup with ANY/IPV4/IPV6 filtering. Empty success is invalid.
    * Outputs are cleared on failure. Legacy resolve_addr remains IPv4
    * preferred, with IPv6 fallback when no IPv4 answer exists.
+   * ESP and BK7258 put IPv4 answers ahead of IPv6 answers for ANY.
    * POSIX and ESP resolve reserved localhost names locally and return
    * NOT_FOUND for reserved .invalid names without sending a DNS query.
    */

@@ -544,6 +544,12 @@ static h2_pal_result_t esp_net_resolve_all(void* user, const char* host,
   memset(out_addrs, 0, sizeof(*out_addrs));
   if (net_has_reserved_suffix(host, "invalid")) return H2_PAL_ERR_NOT_FOUND;
   if (net_has_reserved_suffix(host, "localhost")) {
+    if (family != H2_PAL_NET_FAMILY_IPV6) {
+      h2_pal_net_addr_t* loopback = &out_addrs->addrs[out_addrs->count++];
+      loopback->family = H2_PAL_NET_FAMILY_IPV4;
+      loopback->ip[0] = 127u;
+      loopback->ip[3] = 1u;
+    }
 #if LWIP_IPV6
     if (family != H2_PAL_NET_FAMILY_IPV4) {
       h2_pal_net_addr_t* loopback = &out_addrs->addrs[out_addrs->count++];
@@ -553,12 +559,6 @@ static h2_pal_result_t esp_net_resolve_all(void* user, const char* host,
 #else
     if (family == H2_PAL_NET_FAMILY_IPV6) return H2_PAL_ERR_UNSUPPORTED;
 #endif
-    if (family != H2_PAL_NET_FAMILY_IPV6) {
-      h2_pal_net_addr_t* loopback = &out_addrs->addrs[out_addrs->count++];
-      loopback->family = H2_PAL_NET_FAMILY_IPV4;
-      loopback->ip[0] = 127u;
-      loopback->ip[3] = 1u;
-    }
     return H2_PAL_OK;
   }
   char literal[64];
@@ -599,8 +599,8 @@ static h2_pal_result_t esp_net_resolve_all(void* user, const char* host,
     out_addrs->count = 1u;
     return H2_PAL_OK;
   }
-  const h2_pal_net_family_t families[] = {H2_PAL_NET_FAMILY_IPV6,
-                                          H2_PAL_NET_FAMILY_IPV4};
+  const h2_pal_net_family_t families[] = {H2_PAL_NET_FAMILY_IPV4,
+                                          H2_PAL_NET_FAMILY_IPV6};
   h2_pal_result_t failure = H2_PAL_ERR_NOT_FOUND;
   for (size_t query = 0u; query < 2u; ++query) {
     if (family != H2_PAL_NET_FAMILY_ANY && family != families[query]) {
