@@ -1,5 +1,6 @@
 #include "h2_esp_board_modem_handshake.h"
 #include "h2_esp_board_modem_lifecycle.h"
+#include "h2_esp_board_modem_pdp.h"
 #include "h2_esp_board_modem_audio.h"
 #include "h2_esp_board_modem_ri.h"
 #include "h2_esp_board_modem_sleep.h"
@@ -129,6 +130,8 @@ static esp_netif_t* s_ppp_netif;
 static EventGroupHandle_t s_ppp_events;
 static esp_event_handler_instance_t s_ip_got_instance;
 static esp_event_handler_instance_t s_ip_lost_instance;
+static esp_event_handler_instance_t s_ip6_got_instance;
+H2_ATOMIC_DEFINE_STATIC(bool, s_ppp_ip6_ready, false);
 static esp_event_handler_instance_t s_ppp_status_instance;
 static portMUX_TYPE s_call_monitor_lock = portMUX_INITIALIZER_UNLOCKED;
 static h2_pal_modem_call_status_t s_call_monitor_status;
@@ -896,7 +899,8 @@ static bool modem_data_is_open(void) {
   h2_pal_modem_data_status_t status = {0};
   return h2_pal_modem_get_data_status(&s_modem.platform, &status) ==
              H2_PAL_OK &&
-         status.state == H2_PAL_MODEM_DATA_OPEN && status.ip4_valid != 0u;
+         status.state == H2_PAL_MODEM_DATA_OPEN &&
+         (status.ip4_valid != 0u || h2_atomic_load(&s_ppp_ip6_ready));
 }
 
 static h2_pal_result_t modem_data_state_set(h2_pal_modem_data_state_t state,
@@ -904,6 +908,8 @@ static h2_pal_result_t modem_data_state_set(h2_pal_modem_data_state_t state,
   const h2_pal_result_t rc =
       h2_pal_mutex_lock(s_modem.config.sync_api, s_modem.lock);
   if (rc != H2_PAL_OK) return rc;
+  if (state == H2_PAL_MODEM_DATA_OPENING || state == H2_PAL_MODEM_DATA_CLOSED)
+    h2_atomic_store(&s_ppp_ip6_ready, false);
   if (state == H2_PAL_MODEM_DATA_OPENING)
     memset(&s_modem.data_status, 0, sizeof(s_modem.data_status));
   s_modem.data_status.state = state;
@@ -916,6 +922,7 @@ static void tiga_modem_mark_data_closed(h2_pal_result_t result,
                                         int post_event) {
   if (h2_pal_mutex_lock(s_modem.config.sync_api, s_modem.lock) != H2_PAL_OK)
     return;
+  h2_atomic_store(&s_ppp_ip6_ready, false);
   s_modem.data_status.state = H2_PAL_MODEM_DATA_CLOSED;
   s_modem.data_status.ip4_valid = 0u;
   s_modem.data_status.last_error = result;
@@ -1077,6 +1084,7 @@ int h2_esp_tiga_board_modem_atomics_prepare(void) { return H2_PAL_OK; }
 static void modem_sim_invalidate_data(void* user) {
   (void)user;
   h2_atomic_store(&s_sim_data_invalid, true);
+  h2_atomic_store(&s_ppp_ip6_ready, false);
   if (s_ppp_events != NULL) {
     xEventGroupClearBits(s_ppp_events, H2_TIGA_ESP_MODEM_PPP_GOT_IP_BIT);
     xEventGroupSetBits(s_ppp_events, H2_TIGA_ESP_MODEM_PPP_ERROR_BIT);
@@ -1089,8 +1097,35 @@ static void tiga_modem_ppp_ip_handler_locked(void* arg, esp_event_base_t base,
                                              void* event_data) {
   (void)arg;
   (void)base;
+  if (event_id == IP_EVENT_GOT_IP6) {
+    const ip_event_got_ip6_t* got_ip6 = event_data;
+    if (got_ip6 == NULL || got_ip6->esp_netif != s_ppp_netif ||
+        h2_atomic_load(&s_sim_data_invalid) ||
+        h2_atomic_load(&s_ppp_close_requested) ||
+        !h2_pal_net_ipv6_is_non_link_local_unicast(
+            (const uint8_t*)got_ip6->ip6_info.ip.addr))
+      return;
+    if (s_modem.data_status.state != H2_PAL_MODEM_DATA_OPEN &&
+        s_modem.data_status.state != H2_PAL_MODEM_DATA_OPENING)
+      return;
+    const bool opened = s_modem.data_status.state != H2_PAL_MODEM_DATA_OPEN;
+    h2_atomic_store(&s_ppp_ip6_ready, true);
+    s_modem.data_status.state = H2_PAL_MODEM_DATA_OPEN;
+    s_modem.data_status.last_error = H2_PAL_OK;
+    esp_netif_action_connected(s_ppp_netif, base, event_id, event_data);
+    if (s_ppp_events != NULL)
+      xEventGroupSetBits(s_ppp_events, H2_TIGA_ESP_MODEM_PPP_GOT_IP_BIT);
+    ESP_LOGW(TAG, "H2_TIGA_PPP family=IPv6 state=ready");
+    tiga_modem_report_netif_change();
+    if (opened)
+      tiga_modem_post_event(H2_PAL_SYSTEM_EVENT_TYPE_MODEM_DATA_OPENED,
+                            &s_modem.data_status, sizeof(s_modem.data_status));
+    return;
+  }
   if (event_id == IP_EVENT_PPP_GOT_IP) {
-    if (h2_atomic_load(&s_sim_data_invalid)) return;
+    if (h2_atomic_load(&s_sim_data_invalid) ||
+        h2_atomic_load(&s_ppp_close_requested))
+      return;
     esp_netif_action_connected(s_ppp_netif, base, event_id, event_data);
     const ip_event_got_ip_t* got_ip = (const ip_event_got_ip_t*)event_data;
     s_modem.data_status.state = H2_PAL_MODEM_DATA_OPEN;
@@ -1098,16 +1133,20 @@ static void tiga_modem_ppp_ip_handler_locked(void* arg, esp_event_base_t base,
     s_modem.data_status.ip4_valid =
         got_ip != NULL && got_ip->ip_info.ip.addr != 0u ? 1u : 0u;
     s_modem.data_status.last_error = H2_PAL_OK;
+    if (s_modem.data_status.ip4_valid != 0u)
+      ESP_LOGW(TAG, "H2_TIGA_PPP family=IPv4 state=ready");
 
     esp_netif_dns_info_t dns;
     if (s_ppp_netif != NULL &&
         esp_netif_get_dns_info(s_ppp_netif, ESP_NETIF_DNS_MAIN, &dns) ==
-            ESP_OK) {
+            ESP_OK &&
+        dns.ip.type == ESP_IPADDR_TYPE_V4) {
       s_modem.data_status.dns1_ip4 = dns.ip.u_addr.ip4.addr;
     }
     if (s_ppp_netif != NULL &&
         esp_netif_get_dns_info(s_ppp_netif, ESP_NETIF_DNS_BACKUP, &dns) ==
-            ESP_OK) {
+            ESP_OK &&
+        dns.ip.type == ESP_IPADDR_TYPE_V4) {
       s_modem.data_status.dns2_ip4 = dns.ip.u_addr.ip4.addr;
     }
     if (s_ppp_events != NULL) {
@@ -1117,6 +1156,7 @@ static void tiga_modem_ppp_ip_handler_locked(void* arg, esp_event_base_t base,
     tiga_modem_post_event(H2_PAL_SYSTEM_EVENT_TYPE_MODEM_DATA_OPENED,
                           &s_modem.data_status, sizeof(s_modem.data_status));
   } else if (event_id == IP_EVENT_PPP_LOST_IP) {
+    h2_atomic_store(&s_ppp_ip6_ready, false);
     if (s_ppp_events != NULL) {
       xEventGroupClearBits(s_ppp_events, H2_TIGA_ESP_MODEM_PPP_GOT_IP_BIT);
       xEventGroupSetBits(s_ppp_events, H2_TIGA_ESP_MODEM_PPP_STOPPED_BIT);
@@ -1343,6 +1383,11 @@ static h2_pal_result_t tiga_modem_init(void* user) {
                                               &s_ip_lost_instance);
   }
   if (err == ESP_OK) {
+    err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_GOT_IP6,
+                                              tiga_modem_ppp_ip_handler, NULL,
+                                              &s_ip6_got_instance);
+  }
+  if (err == ESP_OK) {
     err = esp_event_handler_instance_register(
         NETIF_PPP_STATUS, ESP_EVENT_ANY_ID, tiga_modem_ppp_status_handler, NULL,
         &s_ppp_status_instance);
@@ -1427,6 +1472,13 @@ static h2_pal_result_t modem_destroy_transport(uint32_t timeout_ms) {
     if (err != ESP_OK) return map_esp_error(err);
     s_ip_got_instance = NULL;
   }
+  if (s_ip6_got_instance != NULL) {
+    const esp_err_t err = esp_event_handler_instance_unregister(
+        IP_EVENT, IP_EVENT_GOT_IP6, s_ip6_got_instance);
+    if (err != ESP_OK) return map_esp_error(err);
+    s_ip6_got_instance = NULL;
+  }
+  h2_atomic_store(&s_ppp_ip6_ready, false);
   /* Stop app-owned callbacks before esp_modem tears down PPP. Destroy can
    * post the final ERRORUSER/DISCONNECT events on the default event loop. */
   tiga_modem_rx_set_source(TIGA_MODEM_RX_OFF);
@@ -1893,12 +1945,13 @@ static h2_pal_result_t tiga_modem_wait_registered(uint32_t timeout_ms) {
 
 static h2_pal_result_t tiga_modem_set_apn(
     h2_pal_modem_t* platform, const h2_pal_modem_apn_config_t* config) {
-  h2_pal_result_t rc = h2_quectel_modem_set_apn(platform, config);
+  h2_pal_result_t rc = h2_quectel_modem_set_apn_with_pdp(
+      platform, config, H2_QUECTEL_PDP_DUAL_STACK);
   if (rc != H2_PAL_OK) {
     return rc;
   }
   if (s_dce != NULL) {
-    esp_err_t err = esp_modem_set_apn(s_dce, config->apn);
+    esp_err_t err = h2_tiga_modem_configure_pdp(s_dce, config->apn, "IPV4V6");
     if (err != ESP_OK) {
       ESP_LOGW(TAG, "set esp_modem APN failed: %s", esp_err_to_name(err));
       s_dce_apn_configured = false;
@@ -1920,6 +1973,7 @@ static h2_pal_result_t tiga_modem_set_apn(
       return map_esp_error(err);
     }
     s_dce_apn_configured = true;
+    ESP_LOGW(TAG, "H2_TIGA_PPP pdp=IPV4V6 state=configured");
   } else {
     s_dce_apn_configured = false;
   }
