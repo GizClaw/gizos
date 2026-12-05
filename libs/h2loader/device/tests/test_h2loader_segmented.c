@@ -1,4 +1,4 @@
-#include "h2_loader_package.h"
+#include "../src/h2_loader_package_internal.h"
 #include "h2_loader_sha256.h"
 #include "h2_h2loader_host_package.h"
 
@@ -208,7 +208,8 @@ static void checksum(const uint8_t* data, size_t len, char out[65]) {
   h2_loader_sha256_hex(hash, out);
 }
 
-static void run_case(int same_app, int same_data, int broken_member) {
+static void run_case(int same_app, int same_data, int broken_member,
+                     int image_only, int has_data) {
   fixture_t f = {0};
   const h2_pal_mem_vtable_t mv = {.alloc = allocate, .free = release};
   const h2_pal_mem_api_t mem = {.user = &f, .vtable = &mv};
@@ -245,7 +246,7 @@ static void run_case(int same_app, int same_data, int broken_member) {
               .read = source_read,
               .user = (void*)new_app},
       .data_entries = &data,
-      .data_entry_count = 1u,
+      .data_entry_count = has_data ? 1u : 0u,
       .write = package_write,
       .write_user = &f};
   h2_h2loader_host_package_writer_result_t produced;
@@ -271,12 +272,23 @@ static void run_case(int same_app, int same_data, int broken_member) {
                                        .clear_data_user = &f};
   h2_loader_package_t package;
   h2_loader_package_inspection_t inspection;
-  assert(h2_loader_package_init(&package, &config) == H2_PAL_OK);
-  assert(h2_loader_package_inspect_path(&package, package.config.package_path,
-                                        &inspection) == H2_PAL_OK);
+  const h2_loader_data_policy_t policy =
+      image_only ? H2_LOADER_DATA_IMAGE_ONLY : H2_LOADER_DATA_INSTALL;
+  assert(h2_loader_package_init_with_data_policy(&package, &config, policy) ==
+         H2_PAL_OK);
+  assert(h2_loader_package_data_policy(&package) == policy);
+  const int inspected = h2_loader_package_inspect_path(
+      &package, package.config.package_path, &inspection);
+  if (image_only && has_data) {
+    assert(inspected == H2_PAL_ERR_UNSUPPORTED);
+    assert(f.app_begins == 0u && f.data_clears == 0u);
+    return;
+  }
+  assert(inspected == H2_PAL_OK);
   assert(inspection.manifest.format == 2u &&
          inspection.data_checksum_len == 65u);
-  assert(inspection.data_bytes == DATA_SIZE && inspection.pixa_bytes == 0u);
+  assert(inspection.data_bytes == (has_data ? DATA_SIZE : 0u) &&
+         inspection.pixa_bytes == 0u);
   if (broken_member != 0) {
     if (broken_member == 3) {
       char* value = strstr((char*)f.package + 512u, "data_sha256=");
@@ -347,13 +359,15 @@ int main(void) {
     new_data[i] = (uint8_t)(1u + state % 255u);
   }
   for (int app = 0; app <= 1; ++app)
-    for (int data = 0; data <= 1; ++data) run_case(app, data, 0);
+    for (int data = 0; data <= 1; ++data) run_case(app, data, 0, 0, 1);
   /* A deliberately invalid skipped stream proves that it was not inflated. */
-  run_case(1, 0, 1);
-  run_case(0, 1, 2);
-  run_case(1, 1, 1);
-  run_case(0, 0, 1);
-  run_case(0, 0, 2);
-  run_case(0, 0, 3);
+  run_case(1, 0, 1, 0, 1);
+  run_case(0, 1, 2, 0, 1);
+  run_case(1, 1, 1, 0, 1);
+  run_case(0, 0, 1, 0, 1);
+  run_case(0, 0, 2, 0, 1);
+  run_case(0, 0, 3, 0, 1);
+  run_case(0, 1, 0, 1, 0);
+  run_case(0, 1, 0, 1, 1);
   return 0;
 }

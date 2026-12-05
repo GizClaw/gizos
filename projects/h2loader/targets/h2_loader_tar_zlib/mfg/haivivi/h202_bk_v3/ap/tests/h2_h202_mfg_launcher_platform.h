@@ -14,8 +14,7 @@ int h2_h202_loader_uart_start(h2_runtime_t* runtime,
 int h2_bk_target_task_policy_install(void);
 void bk_init(void);
 void rtos_delay_milliseconds(uint32_t delay_ms);
-
-static inline uint32_t rtos_get_time(void) { return 0u; }
+uint32_t rtos_get_time(void);
 static inline int bk_wdt_feed(void) { return 0; }
 
 typedef int flash_protect_type_t;
@@ -37,33 +36,28 @@ static inline int bk_flash_read_bytes(uint32_t address, void* data,
   return -1;
 }
 
-typedef struct mbedtls_sha256_context {
-  int unused;
-} mbedtls_sha256_context;
+typedef h2_loader_sha256_t mbedtls_sha256_context;
 static inline void mbedtls_sha256_init(mbedtls_sha256_context* ctx) {
-  (void)ctx;
+  h2_loader_sha256_init(ctx);
 }
 static inline void mbedtls_sha256_free(mbedtls_sha256_context* ctx) {
   (void)ctx;
 }
 static inline int mbedtls_sha256_starts(mbedtls_sha256_context* ctx,
                                         int is224) {
-  (void)ctx;
-  (void)is224;
+  if (is224) return -1;
+  h2_loader_sha256_init(ctx);
   return 0;
 }
 static inline int mbedtls_sha256_update(mbedtls_sha256_context* ctx,
                                         const uint8_t* data, size_t len) {
-  (void)ctx;
-  (void)data;
-  (void)len;
+  h2_loader_sha256_update(ctx, data, len);
   return 0;
 }
 static inline int mbedtls_sha256_finish(mbedtls_sha256_context* ctx,
                                         uint8_t out[32]) {
-  (void)ctx;
-  (void)out;
-  return -1;
+  h2_loader_sha256_finish(ctx, out);
+  return 0;
 }
 
 #endif

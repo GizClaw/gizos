@@ -1,4 +1,5 @@
 #include "h2_loader_package.h"
+#include "h2_loader_package_internal.h"
 
 #include "h2_bundle_tar.h"
 #include "h2_bundle_archive.h"
@@ -1291,6 +1292,14 @@ static h2_bundle_digest_api_t segment_digest(h2_loader_package_t* package) {
   };
 }
 
+static int require_empty_data_tar(void* user, const uint8_t* data, size_t len) {
+  (void)user;
+  for (size_t i = 0; i < len; ++i) {
+    if (data[i] != 0u) return H2_PAL_ERR_UNSUPPORTED;
+  }
+  return H2_PAL_OK;
+}
+
 static int inspect_segmented_path(h2_loader_package_t* package,
                                   const char* path,
                                   h2_loader_package_inspection_t* inspection) {
@@ -1303,6 +1312,21 @@ static int inspect_segmented_path(h2_loader_package_t* package,
   if (rc != H2_PAL_OK) return rc;
   rc = h2_bundle_segmented_inspect(h2_bundle_segmented_file_read, &source,
                                    stat.size, &digest, &inspection->segments);
+  if (rc == H2_PAL_OK &&
+      h2_loader_package_data_policy(package) == H2_LOADER_DATA_IMAGE_ONLY) {
+    const h2_bundle_segmented_manifest_t* m = &inspection->segments;
+    static const char empty_sha256[] =
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    if (m->data_bytes != 0u || m->pixa_bytes != 0u ||
+        m->data.size > 64u * 1024u ||
+        strcmp(m->data_sha256, empty_sha256) != 0) {
+      rc = H2_PAL_ERR_UNSUPPORTED;
+    } else {
+      rc = h2_bundle_segmented_inflate(h2_bundle_segmented_file_read, &source,
+                                       &m->data, package->config.allocator,
+                                       require_empty_data_tar, NULL);
+    }
+  }
   int close_rc = h2_pal_fs_close(source.fs, source.file);
   if (rc == H2_PAL_OK) rc = close_rc;
   if (rc != H2_PAL_OK) {
@@ -1449,6 +1473,10 @@ int h2_loader_package_inspect_path(
     return H2_BUNDLE_ERR_ZLIB;
   }
   rc = layout_validator_finish(&validator);
+  if (rc == H2_PAL_OK &&
+      h2_loader_package_data_policy(package) == H2_LOADER_DATA_IMAGE_ONLY &&
+      (validator.data_seen || !validator.manifest_seen))
+    rc = H2_PAL_ERR_UNSUPPORTED;
   layout_validator_abort(&validator);
   return rc;
 }
@@ -1541,6 +1569,8 @@ int h2_loader_package_plan_install(
       return rc;
     }
   }
+  if (h2_loader_package_data_policy(package) == H2_LOADER_DATA_IMAGE_ONLY)
+    return H2_PAL_OK;
   rc = installed_data_checksum_matches(package, inspection, &matches);
   if (rc != H2_PAL_OK) {
     return rc;
@@ -1559,6 +1589,8 @@ int h2_loader_package_install_staged(h2_loader_package_t* package,
   if (package == NULL || identity == NULL || !identity->valid) {
     return H2_PAL_ERR_INVALID_ARG;
   }
+  if (h2_loader_package_data_policy(package) == H2_LOADER_DATA_IMAGE_ONLY)
+    return H2_PAL_ERR_UNSUPPORTED;
   {
     int rc = verify_archive_checksum(package, identity);
     if (rc != H2_PAL_OK) {
@@ -1684,6 +1716,8 @@ int h2_loader_package_install_to(
       inspection->data_checksum_len > sizeof(inspection->data_checksum) ||
       (plan->update_app != 0 && plan->update_app != 1) ||
       (plan->update_data != 0 && plan->update_data != 1) ||
+      (plan->update_data &&
+       h2_loader_package_data_policy(package) == H2_LOADER_DATA_IMAGE_ONLY) ||
       destination_partition_id == 0u || inspection->manifest.image_size == 0u ||
       (inspection->manifest.role != H2_LOADER_IMAGE_ROLE_APP &&
        inspection->manifest.role != H2_LOADER_IMAGE_ROLE_H2LOADER) ||
@@ -1763,7 +1797,9 @@ int h2_loader_package_install_to(
 
   memset(&options, 0, sizeof(options));
   options.archive_path = package->config.package_path;
-  options.data_root = package->config.data_root;
+  /* The bundle API requires a root even when data installation is skipped. */
+  options.data_root =
+      default_if_empty(package->config.data_root, H2_LOADER_DEFAULT_DATA_ROOT);
   options.installed_checksum_path = package->config.installed_checksum_path;
   options.app_writer = plan->update_app ? &app_writer : NULL;
   options.clear_data = package->config.clear_data;

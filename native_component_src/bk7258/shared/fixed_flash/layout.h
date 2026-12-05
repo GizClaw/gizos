@@ -5,8 +5,8 @@
  * its own table: the Loader table lists the Loader window as
  * primary_cp_app + primary_ap_app and the App window as s_app; the App table
  * lists its code as primary_cp_app + primary_ap_app and the Loader window as
- * s_app. App-owned data may follow that code before ota_fina_executive; the
- * complete managed App slot still ends at the execution-flags partition.
+ * s_app. App-owned data may follow that code. The managed App slot ends at
+ * h2_stage when present, otherwise at the execution-flags partition.
  * Both images list the same h2_boot_request sector. Executable images contain
  * 32 data bytes + 2 CRC bytes per block.
  */
@@ -40,20 +40,37 @@ static inline int h2_fixed_window_end(const h2_fixed_window_t* w,
  * can reserve a data tail without changing its installed Loader's boot record
  * or update capacity. A Loader's explicit s_app extent must already agree;
  * do not silently enlarge a mismatched board layout. No mutation on failure. */
-static inline int h2_fixed_layout_complete_app_window(
-    h2_fixed_layout_t* layout, h2_fixed_window_t execution_flags) {
+static inline int h2_fixed_layout_complete_app_window_with_stage(
+    h2_fixed_layout_t* layout, h2_fixed_window_t execution_flags,
+    h2_fixed_window_t stage) {
   uint32_t code_end, flags_end;
   if (!layout || !h2_fixed_window_end(&layout->app, &code_end) ||
       !h2_fixed_window_end(&execution_flags, &flags_end) ||
       execution_flags.size < H2_FIXED_SECTOR_SIZE ||
       execution_flags.offset % H2_FIXED_SECTOR_SIZE != 0u ||
-      execution_flags.offset < code_end || flags_end > layout->control_offset ||
-      (!layout->app_table && execution_flags.offset != code_end))
+      execution_flags.offset < code_end || flags_end > layout->control_offset)
     return 0;
-  const uint32_t size = execution_flags.offset - layout->app.offset;
+  uint32_t app_end = execution_flags.offset;
+  if (stage.offset != 0u || stage.size != 0u) {
+    uint32_t stage_end;
+    if (!h2_fixed_window_end(&stage, &stage_end) || stage.offset < code_end ||
+        stage.offset % H2_FIXED_SECTOR_SIZE != 0u ||
+        stage.size % H2_FIXED_SECTOR_SIZE != 0u || stage_end > app_end)
+      return 0;
+    app_end = stage.offset;
+  }
+  if (!layout->app_table && app_end != code_end) return 0;
+  const uint32_t size = app_end - layout->app.offset;
   if (size % H2_FIXED_WINDOW_ALIGN != 0u) return 0;
   layout->app.size = size;
   return 1;
+}
+
+static inline int h2_fixed_layout_complete_app_window(
+    h2_fixed_layout_t* layout, h2_fixed_window_t execution_flags) {
+  const h2_fixed_window_t no_stage = {0};
+  return h2_fixed_layout_complete_app_window_with_stage(layout, execution_flags,
+                                                        no_stage);
 }
 
 /* Derive both windows from one image's partition table. own_cp/own_ap are the

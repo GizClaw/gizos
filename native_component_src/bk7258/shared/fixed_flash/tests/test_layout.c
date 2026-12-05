@@ -169,11 +169,33 @@ static void test_app_owned_data_tail(void) {
          loader.app.size == old_size);
 }
 
+static void test_stage_excluded_from_both_app_windows(void) {
+  h2_fixed_layout_t loader, app;
+  tables((board_t){2448u, 1156u, 1156u}, &loader, &app);
+  loader.app.size = app.app.size = KIB(2992);
+  const h2_fixed_window_t flags = {0x75f000u, KIB(4)};
+  const h2_fixed_window_t stage = {0x561000u, KIB(2040)};
+  assert(h2_fixed_layout_complete_app_window_with_stage(&loader, flags, stage));
+  assert(h2_fixed_layout_complete_app_window_with_stage(&app, flags, stage));
+  assert(loader.app.size == KIB(2992) && loader.app.size == app.app.size);
+  assert(!h2_fixed_layout_complete_app_window_with_stage(
+      &loader, flags, (h2_fixed_window_t){stage.offset - KIB(68), KIB(2040)}));
+  assert(!h2_fixed_layout_complete_app_window_with_stage(
+      &app, flags, (h2_fixed_window_t){stage.offset, KIB(2044)}));
+  assert(!h2_fixed_layout_complete_app_window_with_stage(
+      &loader, flags, (h2_fixed_window_t){stage.offset + KIB(68), KIB(1972)}));
+  h2_fixed_boot_request_t request = {H2_FIXED_REQUEST_MAGIC, loader.app.offset,
+                                     loader.app.size, 0u, H2_FIXED_ERASED};
+  request.check = ~(request.magic ^ request.app_offset ^ request.app_size);
+  assert(h2_fixed_request_valid(&request, &app));
+}
+
 int main(void) {
   test_relay_head_offset();
   test_board_owned_sizes();
   test_rejects_non_fixed_tables();
   test_request_follows_layout();
   test_app_owned_data_tail();
+  test_stage_excluded_from_both_app_windows();
   return 0;
 }

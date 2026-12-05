@@ -15,9 +15,11 @@ firmware_native_component(
     srcs = [
         "ap/src/h2_bk7258_board.c",
         "ap/src/h2_bk7258_board_fs.c",
+        "ap/src/h2_h202_stage_fs.c",
     ],
     hdrs = [
         "ap/include/h2_bk7258_board.h",
+        "ap/src/h2_bk7258_board_private.h",
         "include/h2_h202_board_config.h",
     ],
     component_directory = "boards/haivivi/h202_bk_v3/bk7258/ap",
@@ -40,6 +42,7 @@ firmware_native_component(
         "ap/src/h2_bk7258_board_led.c",
         "ap/src/h2_bk7258_board_power.c",
         "ap/src/h2_bk7258_board_runtime.c",
+        "ap/src/h2_h202_stage_fs.c",
     ],
     hdrs = [
         "ap/include/h2_bk7258_board.h",

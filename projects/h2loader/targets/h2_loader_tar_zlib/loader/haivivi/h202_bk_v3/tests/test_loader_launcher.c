@@ -7,7 +7,8 @@
 static int board_result, fs_result;
 static h2_pal_fs_api_t s_h2loader_fs;
 int h2_bk7258_board_init(void) { return board_result; }
-int h2_bk7258_board_fs_init(h2_pal_fs_api_t* fs) {
+int h2_h202_board_stage_fs_init(h2_pal_fs_api_t* fs, const char* mount_path) {
+  assert(strcmp(mount_path, "/dl") == 0);
   (void)fs;
   return fs_result;
 }

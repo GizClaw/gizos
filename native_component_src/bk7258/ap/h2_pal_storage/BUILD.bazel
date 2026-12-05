@@ -7,15 +7,18 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(["include/h2_bk_platform_storage.h"])
 
+_FLASH_PROTECTION_HEADER = ["src/h2_bk_flash_protection.h"]
+
 firmware_native_component(
     name = "h2_pal_storage",
     srcs = [
         "src/h2_bk_platform_disk.c",
+        "src/h2_bk_platform_flash_fs.c",
         "src/h2_bk_platform_sd_fs.c",
     ],
     hdrs = [
         "include/h2_bk_platform_storage.h",
-    ],
+    ] + _FLASH_PROTECTION_HEADER,
     data = ["CMakeLists.txt"],
     execution_unit = "ap",
     deps = ["//pal:unsupported"],
@@ -28,7 +31,7 @@ cc_test(
         "src/h2_bk_platform_disk.c",
         "tests/h2_bk_disk_test_sdk.h",
         "tests/test_h2_bk_platform_disk.c",
-    ],
+    ] + _FLASH_PROTECTION_HEADER,
     conlyopts = H2_C11_OPTS,
     copts = H2_WARNING_COPTS,
     includes = [
@@ -72,4 +75,34 @@ cc_test(
     local_defines = ["H2_BK_SD_FS_ENABLED=0"],
     target_compatible_with = HOST_TOOL_COMPATIBILITY,
     deps = ["//pal:unsupported"],
+)
+
+cc_test(
+    name = "flash_fs_test",
+    srcs = [
+        "include/h2_bk_platform_storage.h",
+        "src/h2_bk_platform_flash_fs.c",
+        "tests/h2_bk_flash_fs_test_sdk.h",
+        "tests/test_h2_bk_platform_flash_fs.c",
+    ] + _FLASH_PROTECTION_HEADER,
+    conlyopts = H2_C11_OPTS,
+    copts = H2_WARNING_COPTS + select({
+        # The pinned LittleFS lfs_ctz fallback uses unsigned unary minus.
+        "//tools/bazel/platforms:is_windows_x86_64": ["/wd4146"],
+        "//conditions:default": [],
+    }),
+    includes = [
+        "include",
+        "tests",
+    ],
+    local_defines = [
+        "H2_BK_FLASH_FS_ENABLED=1",
+        "H2_BK_FLASH_FS_HOST_TEST=1",
+        "LFS_NAME_MAX=32",
+    ],
+    target_compatible_with = HOST_TOOL_COMPATIBILITY,
+    deps = [
+        "//pal",
+        "//third_party:vendor_third_party_mklittlefs",
+    ],
 )

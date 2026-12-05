@@ -1224,7 +1224,8 @@ static void test_reset(void) {
   h2_loader_mfg_summary_t summary;
   stored(&summary);
   for (unsigned i = 0; i < H2_H202_MFG_ITEM_COUNT; ++i)
-    assert(summary.step_status[i] == H2_LOADER_MFG_STEP_UNTESTED);
+    assert(summary.step_status[i] ==
+           (i == H2_H202_MFG_SD ? H2_H202_MFG_PASSED : H2_H202_MFG_UNTESTED));
   stop();
   puts("service reset gesture ok");
 }
@@ -1319,7 +1320,8 @@ static void test_resume_and_aging(void) {
   h2_loader_mfg_summary_t summary;
   stored(&summary);
   for (unsigned i = 0; i < H2_H202_MFG_ITEM_COUNT; ++i)
-    assert(summary.step_status[i] == H2_LOADER_MFG_STEP_UNTESTED);
+    assert(summary.step_status[i] ==
+           (i == H2_H202_MFG_SD ? H2_H202_MFG_PASSED : H2_H202_MFG_UNTESTED));
   stop();
   /* Nine PASSED results go straight to aging. */
   uint8_t results[H2_H202_MFG_ITEM_COUNT];

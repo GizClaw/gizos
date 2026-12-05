@@ -32,11 +32,13 @@
 #define H2_H202_MFG_STAGE_PREV_PATH "/dl/update.tar.zlib.prev"
 #define H2_H202_MFG_RETRY_DELAY_MS 10000u
 #define H2_H202_MFG_SD_POLL_MS 250u
+#define H2_H202_MFG_SD_EDGE_TIMEOUT_MS 60000u
 #define H2_H202_MFG_FLASH_SECTOR_SIZE 4096u
 #define H2_H202_MFG_COREDUMP_ADDR H2_H202_COREDUMP_ADDR
 #define H2_H202_MFG_COREDUMP_SIZE H2_H202_COREDUMP_SIZE
 
 extern const h2_h202_mfg_profile_t h2_h202_mfg_profile;
+extern const h2_h202_mfg_adpcm_t h2_h202_mfg_tf_remove_prompt;
 
 static h2_runtime_t* s_runtime;
 static h2_device_boot_policy_t s_boot;
@@ -76,11 +78,6 @@ static void install_progress(void* user, const h2_bundle_entry_t* entry,
 static int mount_file_point(void* user, const char* path) {
   (void)user;
   return h2_pal_fs_prepare(s_runtime->fs, path);
-}
-
-static int clear_data(void* user, const char* path) {
-  (void)user;
-  return h2_pal_fs_clear(s_runtime->fs, path);
 }
 
 static int digest_start(void* user) {
@@ -220,9 +217,7 @@ static void start_loader(char device_uid[13]) {
                              .update = digest_update,
                              .finish = digest_finish,
                              .abort = digest_abort},
-                  .app_entry_path = "app/bk/app_ab_crc.rbl",
-
-                  .clear_data = clear_data},
+                  .app_entry_path = "app/bk/app_ab_crc.rbl"},
       .pref = s_runtime->pref,
       .power = h2_bk_platform_power_api(),
       .board = H2_H202_BOARD_NAME,
@@ -295,7 +290,7 @@ static void start_loader(char device_uid[13]) {
         firmware.version, &config.active_identity);
   }
   if (rc != H2_PAL_OK) fail("active_identity", rc);
-  rc = h2_loader_init(&s_loader, &config);
+  rc = h2_loader_init_image_only(&s_loader, &config);
   if (rc != H2_PAL_OK) fail("loader_init", rc);
   /* Validation closes REBOOT_APP on failure. Keep UART recovery available and
    * retry validation during startup, even when storage preparation fails. */
@@ -310,52 +305,93 @@ static void start_loader(char device_uid[13]) {
   if (rc != H2_PAL_OK) fail("initialization_unlock", rc);
 }
 
-/* The entry owns this first test. Boot and management both need the card
- * before any package I/O, so UART is already available while we wait. */
-static void run_sd_check(void) {
-  const h2_h202_mfg_profile_t* profile = &h2_h202_mfg_profile;
-  bool waiting_for_card = false;
-  bool wait_for_removal = false;
+static bool wait_for_sd_result(bool record_pass) {
   for (;;) {
-    if (!h2_bk7258_board_sd_present()) {
-      wait_for_removal = false;
-      if (!waiting_for_card) {
-        printf("H202_MFG_SD waiting_for_card\r\n");
-        (void)h2_h202_mfg_startup_feedback(&s_startup_audio, s_runtime, profile,
-                                           H2_H202_MFG_COLOR_YELLOW,
-                                           H2_H202_MFG_PROMPT_SD_INSERT);
-        waiting_for_card = true;
-      }
-      rtos_delay_milliseconds(H2_H202_MFG_SD_POLL_MS);
-      continue;
-    }
-    if (wait_for_removal) {
-      rtos_delay_milliseconds(H2_H202_MFG_SD_POLL_MS);
-      continue;
-    }
-    rtos_delay_milliseconds(H2_H202_MFG_SD_POLL_MS);
-    if (!h2_bk7258_board_sd_present()) continue;
-    waiting_for_card = false;
+    bool passed = record_pass;
     int rc = h2_pal_mutex_lock(s_runtime->sync, s_operation);
-    if (rc != H2_PAL_OK) fail("sd_lock", rc);
-    rc = h2_bk7258_board_sd_check();
+    if (rc != H2_PAL_OK) fail("sd_pref_lock", rc);
+    rc = record_pass
+             ? h2_h202_mfg_record_sd_pass(s_runtime->pref, s_runtime->mem)
+             : h2_h202_mfg_read_sd_pass(s_runtime->pref, s_runtime->mem,
+                                        &passed);
     if (rc != H2_PAL_OK) (void)h2_loader_set_last_result(&s_loader, rc);
     const int unlock = h2_pal_mutex_unlock(s_runtime->sync, s_operation);
-    if (unlock != H2_PAL_OK) fail("sd_unlock", unlock);
-    printf("H202_MFG_SD stage=2 rc=%d\r\n", rc);
-    if (rc == H2_PAL_OK) {
-      (void)h2_h202_mfg_startup_feedback(&s_startup_audio, s_runtime, profile,
-                                         H2_H202_MFG_COLOR_GREEN,
-                                         H2_H202_MFG_PROMPT_SD_PASSED);
-      return;
-    }
-    if (rc != H2_PAL_ERR_UNAVAILABLE) {
-      (void)h2_h202_mfg_startup_feedback(&s_startup_audio, s_runtime, profile,
-                                         H2_H202_MFG_COLOR_RED,
-                                         H2_H202_MFG_PROMPT_SD_FAILED);
-      wait_for_removal = true;
-    }
+    if (unlock != H2_PAL_OK) fail("sd_pref_unlock", unlock);
+    if (rc == H2_PAL_OK) return passed;
+    printf("H202_MFG_SD_PREF mode=%s rc=%d\r\n", record_pass ? "write" : "read",
+           rc);
+    rtos_delay_milliseconds(H2_H202_MFG_RETRY_DELAY_MS);
   }
+}
+
+static bool wait_for_sd_edge(bool present) {
+  const uint32_t started = rtos_get_time();
+  bool changed = false;
+  do {
+    rtos_delay_milliseconds(H2_H202_MFG_SD_POLL_MS);
+    const bool sample_changed = h2_bk7258_board_sd_present() != present;
+    if (sample_changed && changed) return true;
+    changed = sample_changed;
+  } while ((uint32_t)(rtos_get_time() - started) <
+           H2_H202_MFG_SD_EDGE_TIMEOUT_MS);
+  return false;
+}
+
+static void report_sd_failure(int rc) {
+  int lock = h2_pal_mutex_lock(s_runtime->sync, s_operation);
+  if (lock != H2_PAL_OK) fail("sd_lock", lock);
+  (void)h2_loader_set_last_result(&s_loader, rc);
+  lock = h2_pal_mutex_unlock(s_runtime->sync, s_operation);
+  if (lock != H2_PAL_OK) fail("sd_unlock", lock);
+  (void)h2_h202_mfg_startup_feedback(
+      &s_startup_audio, s_runtime, &h2_h202_mfg_profile, H2_H202_MFG_COLOR_RED,
+      H2_H202_MFG_PROMPT_SD_FAILED);
+}
+
+static void run_sd_check(void) {
+  /* A stored pass bypasses the factory mount, which may format a test card. */
+  if (wait_for_sd_result(false)) return;
+  const h2_h202_mfg_profile_t* profile = &h2_h202_mfg_profile;
+  bool present = h2_bk7258_board_sd_present();
+  bool mounted = false;
+  bool saw_edge = false;
+  for (;;) {
+    if (present && !mounted) {
+      int rc = h2_pal_mutex_lock(s_runtime->sync, s_operation);
+      if (rc != H2_PAL_OK) fail("sd_lock", rc);
+      rc = h2_bk7258_board_sd_check();
+      const int unlock = h2_pal_mutex_unlock(s_runtime->sync, s_operation);
+      if (unlock != H2_PAL_OK) fail("sd_unlock", unlock);
+      printf("H202_MFG_SD stage=2 rc=%d\r\n", rc);
+      mounted = rc == H2_PAL_OK;
+      if (!mounted) report_sd_failure(rc);
+    }
+    if (mounted && saw_edge) break;
+
+    if (!present) {
+      printf("H202_MFG_SD waiting_for_card\r\n");
+      (void)h2_h202_mfg_startup_feedback(&s_startup_audio, s_runtime, profile,
+                                         H2_H202_MFG_COLOR_YELLOW,
+                                         H2_H202_MFG_PROMPT_SD_INSERT);
+    } else if (mounted) {
+      printf("H202_MFG_SD remove_test_card\r\n");
+      const int prompt_rc = h2_h202_mfg_startup_audio_play(
+          &s_startup_audio, s_runtime, profile, &h2_h202_mfg_tf_remove_prompt);
+      if (prompt_rc != H2_PAL_OK)
+        printf("H202_MFG_SD remove_prompt rc=%d\r\n", prompt_rc);
+    }
+    while (!wait_for_sd_edge(present)) {
+      printf("H202_MFG_SD edge_timeout present=%d mounted=%d\r\n", (int)present,
+             (int)mounted);
+      report_sd_failure(H2_PAL_ERR_TIMEOUT);
+    }
+    saw_edge = true;
+    present = !present;
+  }
+  (void)wait_for_sd_result(true);
+  (void)h2_h202_mfg_startup_feedback(&s_startup_audio, s_runtime, profile,
+                                     H2_H202_MFG_COLOR_GREEN,
+                                     H2_H202_MFG_PROMPT_SD_PASSED);
 }
 
 /* Retries mount and publish recovery like the Loader; returns once Core
@@ -367,7 +403,6 @@ static void run_startup(void) {
     if (rc != H2_PAL_OK) fail("startup_lock", rc);
     const int revision = validate_acceptance();
     rc = mount_file_point(NULL, H2_BK7258_DL_MOUNT_PATH);
-    if (rc == H2_PAL_OK) rc = mount_file_point(NULL, H2_BK7258_DATA_MOUNT_PATH);
     if (rc == H2_PAL_OK) {
       rc = h2_loader_package_recover_publish(
           s_runtime->fs, s_runtime->pref, s_runtime->mem,
@@ -394,7 +429,8 @@ static void mfg_entry(void* user) {
       h2_h202_mfg_profile.controller.power_hold_ms);
   if (rc != H2_PAL_OK) fail("wake", rc);
   h2_runtime_config_t config;
-  rc = h2_bk7258_board_runtime_config(&config);
+  rc =
+      h2_h202_board_runtime_config_with_stage(&config, H2_BK7258_DL_MOUNT_PATH);
   if (rc == H2_PAL_OK) rc = h2_runtime_init(&config, &s_runtime);
   if (rc != H2_PAL_OK) fail("runtime_init", rc);
   /* Acknowledge the accepted boot before Core hashes the Loader image. */

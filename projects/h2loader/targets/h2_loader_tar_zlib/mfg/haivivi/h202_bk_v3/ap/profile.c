@@ -32,10 +32,14 @@ H2_H202_PROMPT(poweroff_failed)
 H2_H202_PROMPT(retry)
 H2_H202_PROMPT(retry_poweroff)
 H2_H202_PROMPT(battery_failed)
-H2_H202_PROMPT(sd_insert)
-H2_H202_PROMPT(sd_passed)
-H2_H202_PROMPT(sd_failed)
+H2_H202_PROMPT(tf_insert)
+H2_H202_PROMPT(tf_passed)
+H2_H202_PROMPT(tf_failed)
+H2_H202_PROMPT(tf_remove)
 #undef H2_H202_PROMPT
+
+const h2_h202_mfg_adpcm_t h2_h202_mfg_tf_remove_prompt = {
+    h2_h202_prompt_tf_remove, &h2_h202_prompt_tf_remove_size};
 
 #define PROMPT(id, name) \
   [H2_H202_MFG_PROMPT_## \
@@ -132,8 +136,8 @@ const h2_h202_mfg_profile_t h2_h202_mfg_profile = {
             PROMPT(RETRY, retry),
             PROMPT(RETRY_POWEROFF, retry_poweroff),
             PROMPT(BATTERY_FAILED, battery_failed),
-            PROMPT(SD_INSERT, sd_insert),
-            PROMPT(SD_PASSED, sd_passed),
-            PROMPT(SD_FAILED, sd_failed),
+            PROMPT(SD_INSERT, tf_insert),
+            PROMPT(SD_PASSED, tf_passed),
+            PROMPT(SD_FAILED, tf_failed),
         },
 };

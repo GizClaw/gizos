@@ -46,13 +46,18 @@ const h2_fixed_layout_t* h2_bk_fixed_layout(void) {
 #ifdef BK_PARTITION_H2_BOOT_REQUEST
   static h2_fixed_layout_t layout;
   h2_fixed_layout_t candidate;
+  h2_fixed_window_t stage = {0};
+#ifdef BK_PARTITION_H2_STAGE
+  stage = partition_window(BK_PARTITION_H2_STAGE);
+  if (stage.size == 0u) return NULL;
+#endif
   if (!h2_fixed_layout_from_partitions(
           partition_window(BK_PARTITION_APPLICATION),
           partition_window(BK_PARTITION_APPLICATION1),
           partition_window(BK_PARTITION_S_APP),
           partition_window(BK_PARTITION_H2_BOOT_REQUEST), &candidate) ||
-      !h2_fixed_layout_complete_app_window(
-          &candidate, partition_window(BK_PARTITION_OTA_FINA_EXECUTIVE)))
+      !h2_fixed_layout_complete_app_window_with_stage(
+          &candidate, partition_window(BK_PARTITION_OTA_FINA_EXECUTIVE), stage))
     return NULL;
   /* Do not publish the intermediate, code-only App extent. */
   layout = candidate;
