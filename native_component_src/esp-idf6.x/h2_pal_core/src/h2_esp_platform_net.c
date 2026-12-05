@@ -3,10 +3,9 @@
 #include "h2_esp_platform_net_socket.h"
 
 #include <lwip/inet.h>
+#include <lwip/inet_chksum.h>
 #include <lwip/netdb.h>
 #include <lwip/sockets.h>
-
-#include "ping/ping_sock.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -14,6 +13,7 @@
 
 #include "esp_netif.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_crt_bundle.h"
 #include "h2_esp_platform_net_tls_verify.h"
 
@@ -544,6 +544,12 @@ static h2_pal_result_t esp_net_resolve_all(void* user, const char* host,
   memset(out_addrs, 0, sizeof(*out_addrs));
   if (net_has_reserved_suffix(host, "invalid")) return H2_PAL_ERR_NOT_FOUND;
   if (net_has_reserved_suffix(host, "localhost")) {
+    if (family != H2_PAL_NET_FAMILY_IPV6) {
+      h2_pal_net_addr_t* loopback = &out_addrs->addrs[out_addrs->count++];
+      loopback->family = H2_PAL_NET_FAMILY_IPV4;
+      loopback->ip[0] = 127u;
+      loopback->ip[3] = 1u;
+    }
 #if LWIP_IPV6
     if (family != H2_PAL_NET_FAMILY_IPV4) {
       h2_pal_net_addr_t* loopback = &out_addrs->addrs[out_addrs->count++];
@@ -553,12 +559,6 @@ static h2_pal_result_t esp_net_resolve_all(void* user, const char* host,
 #else
     if (family == H2_PAL_NET_FAMILY_IPV6) return H2_PAL_ERR_UNSUPPORTED;
 #endif
-    if (family != H2_PAL_NET_FAMILY_IPV6) {
-      h2_pal_net_addr_t* loopback = &out_addrs->addrs[out_addrs->count++];
-      loopback->family = H2_PAL_NET_FAMILY_IPV4;
-      loopback->ip[0] = 127u;
-      loopback->ip[3] = 1u;
-    }
     return H2_PAL_OK;
   }
   char literal[64];
@@ -599,8 +599,8 @@ static h2_pal_result_t esp_net_resolve_all(void* user, const char* host,
     out_addrs->count = 1u;
     return H2_PAL_OK;
   }
-  const h2_pal_net_family_t families[] = {H2_PAL_NET_FAMILY_IPV6,
-                                          H2_PAL_NET_FAMILY_IPV4};
+  const h2_pal_net_family_t families[] = {H2_PAL_NET_FAMILY_IPV4,
+                                          H2_PAL_NET_FAMILY_IPV6};
   h2_pal_result_t failure = H2_PAL_ERR_NOT_FOUND;
   for (size_t query = 0u; query < 2u; ++query) {
     if (family != H2_PAL_NET_FAMILY_ANY && family != families[query]) {
@@ -1740,104 +1740,112 @@ static h2_pal_result_t esp_net_tls_wrap(void* user,
   return rc;
 }
 
-typedef struct esp_net_ping_context {
-  SemaphoreHandle_t done;
-  h2_pal_net_icmp_echo_result_t result;
-} esp_net_ping_context_t;
-
-static void esp_net_ping_record(esp_ping_handle_t handle, void* args) {
-  esp_net_ping_context_t* context = (esp_net_ping_context_t*)args;
-  uint32_t elapsed_ms = 0u;
-  uint32_t transmitted = 0u;
-  uint32_t received = 0u;
-  (void)esp_ping_get_profile(handle, ESP_PING_PROF_TIMEGAP, &elapsed_ms,
-                             sizeof(elapsed_ms));
-  (void)esp_ping_get_profile(handle, ESP_PING_PROF_REQUEST, &transmitted,
-                             sizeof(transmitted));
-  (void)esp_ping_get_profile(handle, ESP_PING_PROF_REPLY, &received,
-                             sizeof(received));
-  context->result.elapsed_ms = elapsed_ms;
-  context->result.transmitted = transmitted;
-  context->result.received = received;
+static bool esp_net_echo_reply(const uint8_t* bytes, size_t size,
+                               const h2_pal_net_addr_t* target,
+                               const h2_pal_net_addr_t* source,
+                               const uint8_t request[8]) {
+  const bool ipv6 = target->family == H2_PAL_NET_FAMILY_IPV6;
+  if (source->family != target->family ||
+      memcmp(source->ip, target->ip, ipv6 ? 16u : 4u) != 0 ||
+      size < (ipv6 ? 40u : 20u) + 8u || (bytes[0] >> 4) != (ipv6 ? 6u : 4u))
+    return false;
+  /* Both lwIP raw socket families include the IP header. The remote Echo
+   * Reply must return our eight-byte request, after any IP options. */
+  const size_t ip_size = ipv6 ? 40u + ((size_t)bytes[4] << 8) + bytes[5]
+                              : ((size_t)bytes[2] << 8) + bytes[3];
+  if (ip_size != size ||
+      (!ipv6 && ((size_t)(bytes[0] & 0x0fu) * 4u + 8u != size)))
+    return false;
+  const uint8_t* echo = bytes + size - 8u;
+  return echo[0] == (ipv6 ? 129u : 0u) && echo[1] == 0u &&
+         memcmp(echo + 4u, request + 4u, 4u) == 0;
 }
 
-static void esp_net_ping_success(esp_ping_handle_t handle, void* args) {
-  esp_net_ping_record(handle, args);
-}
-
-static void esp_net_ping_timeout(esp_ping_handle_t handle, void* args) {
-  esp_net_ping_record(handle, args);
-}
-
-static void esp_net_ping_end(esp_ping_handle_t handle, void* args) {
-  (void)handle;
-  esp_net_ping_context_t* context = (esp_net_ping_context_t*)args;
-  (void)xSemaphoreGive(context->done);
+static uint64_t esp_net_monotonic_ms(void) {
+  return (uint64_t)esp_timer_get_time() / 1000u;
 }
 
 static h2_pal_result_t esp_net_icmp_echo(
     void* user, const h2_pal_net_addr_t* addr, const h2_pal_net_bind_t* bind,
     uint32_t timeout_ms, h2_pal_net_icmp_echo_result_t* out_result) {
   (void)user;
-  if (addr == NULL || addr->family != H2_PAL_NET_FAMILY_IPV4 ||
-      timeout_ms == 0u || out_result == NULL) {
+  if (addr == NULL || timeout_ms == 0u || out_result == NULL ||
+      (addr->family != H2_PAL_NET_FAMILY_IPV4 &&
+       addr->family != H2_PAL_NET_FAMILY_IPV6)) {
     return H2_PAL_ERR_INVALID_ARG;
   }
-  if (bind != NULL && bind->type != H2_PAL_NET_BIND_DEFAULT) {
+  memset(out_result, 0, sizeof(*out_result));
+  if (addr->family == H2_PAL_NET_FAMILY_IPV6 &&
+      (!LWIP_IPV6 || !h2_pal_net_ipv6_is_non_link_local_unicast(addr->ip) ||
+       addr->scope_id != 0u)) {
     return H2_PAL_ERR_UNSUPPORTED;
   }
-
-  memset(out_result, 0, sizeof(*out_result));
-  esp_net_ping_context_t context = {
-      .done = xSemaphoreCreateBinary(),
-  };
-  if (context.done == NULL) {
-    return H2_PAL_ERR_NO_MEMORY;
+  const bool bound = bind != NULL && bind->type != H2_PAL_NET_BIND_DEFAULT;
+  if (bound && bind->type != H2_PAL_NET_BIND_NETIF)
+    return H2_PAL_ERR_UNSUPPORTED;
+  struct sockaddr_storage destination;
+  socklen_t destination_len = 0u;
+  int rc = addr_to_sockaddr(addr, &destination, &destination_len);
+  if (rc != H2_PAL_OK) return rc;
+  const bool ipv6 = addr->family == H2_PAL_NET_FAMILY_IPV6;
+  uint8_t packet[8] = {ipv6 ? 128u : 8u};
+  rc = h2_pal_crypto_random(h2_esp_platform_crypto_api(), packet + 4u, 4u);
+  if (rc != H2_PAL_OK) return rc;
+  if (!ipv6) {
+    const uint16_t checksum = inet_chksum(packet, sizeof(packet));
+    memcpy(packet + 2u, &checksum, sizeof(checksum));
   }
-
-  esp_ping_config_t config = ESP_PING_DEFAULT_CONFIG();
-  config.count = 1u;
-  config.timeout_ms = timeout_ms;
-  config.interval_ms = 0u;
-  config.target_addr.type = IPADDR_TYPE_V4;
-  memcpy(&config.target_addr.u_addr.ip4.addr, addr->ip, 4u);
-  const esp_ping_callbacks_t callbacks = {
-      .on_ping_success = esp_net_ping_success,
-      .on_ping_timeout = esp_net_ping_timeout,
-      .on_ping_end = esp_net_ping_end,
-      .cb_args = &context,
-  };
-  esp_ping_handle_t handle = NULL;
-  esp_err_t err = esp_ping_new_session(&config, &callbacks, &handle);
-  if (err == ESP_OK) {
-    err = esp_ping_start(handle);
+  /* lwIP writes the ICMPv6 pseudo-header checksum for raw ICMPv6 sockets. */
+  int protocol = IPPROTO_ICMP;
+#if LWIP_IPV6
+  if (ipv6) protocol = IPPROTO_ICMPV6;
+#endif
+  const int fd = socket(family_to_lwip(addr->family), SOCK_RAW, protocol);
+  if (fd < 0) return H2_PAL_ERR_IO;
+  /* esp_net_now_ms() reads wall time, which SNTP can step during a probe. */
+  const uint64_t started_ms = esp_net_monotonic_ms();
+  const uint64_t deadline_ms = started_ms + timeout_ms;
+  if (bound) {
+    rc = esp_net_bind_interface(fd, bind->netif);
+    if (rc == H2_PAL_ERR_NOT_FOUND) rc = H2_PAL_ERR_UNAVAILABLE;
+    if (rc != H2_PAL_OK) goto done;
   }
-  h2_pal_result_t rc = H2_PAL_ERR_IO;
-  if (err == ESP_OK) {
-    const TickType_t grace_ticks = pdMS_TO_TICKS(250u);
-    const uint64_t timeout_ticks =
-        ((uint64_t)timeout_ms * (uint64_t)configTICK_RATE_HZ + 999u) / 1000u;
-    TickType_t wait_ticks =
-        timeout_ticks > (uint64_t)(portMAX_DELAY - grace_ticks)
-            ? portMAX_DELAY
-            : (TickType_t)timeout_ticks + grace_ticks;
-    if (xSemaphoreTake(context.done, wait_ticks) == pdTRUE) {
-      *out_result = context.result;
-      rc = context.result.received > 0u ? H2_PAL_OK : H2_PAL_ERR_TIMEOUT;
-    } else {
-      /* The ping task owns the callbacks until on_ping_end runs. Stop the
-       * session and wait for that callback before releasing its context. */
-      (void)esp_ping_stop(handle);
-      (void)xSemaphoreTake(context.done, portMAX_DELAY);
-      *out_result = context.result;
-      rc = H2_PAL_ERR_TIMEOUT;
+  if (sendto(fd, packet, sizeof(packet), MSG_DONTWAIT,
+             (struct sockaddr*)&destination,
+             destination_len) != (int)sizeof(packet)) {
+    rc = errno == ENETUNREACH || errno == EHOSTUNREACH ? H2_PAL_ERR_UNAVAILABLE
+                                                       : H2_PAL_ERR_IO;
+    goto done;
+  }
+  out_result->transmitted = 1u;
+  for (;;) {
+    const uint64_t now_ms = esp_net_monotonic_ms();
+    const uint32_t remaining_ms =
+        now_ms >= deadline_ms ? 0u : (uint32_t)(deadline_ms - now_ms);
+    rc = remaining_ms != 0u ? h2_esp_net_wait_fd(fd, 0, remaining_ms)
+                            : H2_PAL_ERR_TIMEOUT;
+    if (rc == H2_PAL_ERR_WOULD_BLOCK) continue;
+    if (rc != H2_PAL_OK) break;
+    uint8_t reply[128];
+    struct sockaddr_storage sender;
+    socklen_t sender_len = sizeof(sender);
+    const int count = recvfrom(fd, reply, sizeof(reply), MSG_DONTWAIT,
+                               (struct sockaddr*)&sender, &sender_len);
+    if (count < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+      rc = H2_PAL_ERR_IO;
+      break;
+    }
+    h2_pal_net_addr_t source = {0};
+    if (sockaddr_to_addr((struct sockaddr*)&sender, &source) == H2_PAL_OK &&
+        esp_net_echo_reply(reply, (size_t)count, addr, &source, packet)) {
+      out_result->received = 1u;
+      break;
     }
   }
-  if (handle != NULL) {
-    (void)esp_ping_stop(handle);
-    (void)esp_ping_delete_session(handle);
-  }
-  vSemaphoreDelete(context.done);
+  out_result->elapsed_ms = (uint32_t)(esp_net_monotonic_ms() - started_ms);
+done:
+  close(fd);
   return rc;
 }
 

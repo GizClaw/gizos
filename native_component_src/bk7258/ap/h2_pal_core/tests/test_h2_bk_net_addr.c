@@ -59,7 +59,8 @@ int main(void) {
   assert(list.count == 0);
   assert(h2_bk_net_resolve_all(NULL, "localhost.", H2_PAL_NET_FAMILY_ANY,
                                &list) == H2_PAL_OK);
-  assert(list.count == 2 && list.addrs[0].family == H2_PAL_NET_FAMILY_IPV6 &&
+  assert(list.count == 2 && list.addrs[0].family == H2_PAL_NET_FAMILY_IPV4 &&
+         list.addrs[1].family == H2_PAL_NET_FAMILY_IPV6 &&
          h2_bk_net_first_addr(&list).family == H2_PAL_NET_FAMILY_IPV4);
   assert(h2_bk_net_resolve_all(NULL, "localhost", H2_PAL_NET_FAMILY_IPV6,
                                &list) == H2_PAL_OK);

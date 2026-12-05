@@ -316,6 +316,18 @@ h2_pal_result_t h2_quectel_modem_transport_closed(h2_quectel_modem_t* modem);
 h2_pal_modem_t* h2_quectel_modem_platform(h2_quectel_modem_t* modem);
 h2_pal_result_t h2_quectel_modem_set_apn(
     h2_pal_modem_t* platform, const h2_pal_modem_apn_config_t* config);
+typedef enum h2_quectel_pdp_type {
+  H2_QUECTEL_PDP_IPV4 = 1,
+  H2_QUECTEL_PDP_DUAL_STACK = 3,
+} h2_quectel_pdp_type_t;
+
+/** Apply PDP context 1 and the matching Quectel TCP/IP context. Enum values
+ * are the AT+QICSGP context types. The default set_apn entry requests IPv4.
+ * Dual-stack requests may be rejected by a modem or network and do not imply
+ * assignment of both address families. */
+h2_pal_result_t h2_quectel_modem_set_apn_with_pdp(
+    h2_pal_modem_t* platform, const h2_pal_modem_apn_config_t* config,
+    h2_quectel_pdp_type_t pdp_type);
 h2_pal_result_t h2_quectel_modem_prepare(h2_quectel_modem_t* modem);
 /** @brief Apply a complete, classified URC from a task, never ISR.
  * Takes only the short state lock, never the AT operation lock. Callbacks

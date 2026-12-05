@@ -1164,7 +1164,49 @@ static void test_board_power_cycles(const h2_pal_system_event_api_t* events) {
   assert(h2_quectel_modem_deinit(&modem) == H2_PAL_OK);
 }
 
+typedef struct {
+  const char* pdp;
+  const char* context;
+  unsigned writes;
+} pdp_fixture_t;
+
+static h2_pal_result_t pdp_command(void* user, const char* cmd, char* response,
+                                   size_t response_size, uint32_t timeout_ms) {
+  pdp_fixture_t* fixture = user;
+  if (strncmp(cmd, "AT+CGDCONT=", 11u) == 0) {
+    assert(fixture->writes++ == 0u);
+    assert(strcmp(cmd, fixture->pdp) == 0);
+  } else if (strncmp(cmd, "AT+QICSGP=", 10u) == 0) {
+    assert(fixture->writes++ == 1u);
+    assert(strcmp(cmd, fixture->context) == 0);
+  }
+  return command(NULL, cmd, response, response_size, timeout_ms);
+}
+
+static void test_pdp_type_commands(void) {
+  pdp_fixture_t rows[] = {
+      {"AT+CGDCONT=1,\"IP\",\"internet\"",
+       "AT+QICSGP=1,1,\"internet\",\"user\",\"pw\",1", 0u},
+      {"AT+CGDCONT=1,\"IPV4V6\",\"internet\"",
+       "AT+QICSGP=1,3,\"internet\",\"user\",\"pw\",1", 0u},
+  };
+  const h2_pal_modem_apn_config_t apn = {"internet", "user", "pw"};
+  for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+    const h2_quectel_modem_config_t config = {.command = pdp_command,
+                                              .transport_user = &rows[i]};
+    h2_quectel_modem_t modem;
+    assert(h2_quectel_modem_init(&modem, &config) == H2_PAL_OK);
+    const h2_pal_result_t rc =
+        i == 0u ? h2_quectel_modem_set_apn(&modem.platform, &apn)
+                : h2_quectel_modem_set_apn_with_pdp(&modem.platform, &apn,
+                                                    H2_QUECTEL_PDP_DUAL_STACK);
+    assert(rc == H2_PAL_OK && rows[i].writes == 2u);
+    assert(h2_quectel_modem_deinit(&modem) == H2_PAL_OK);
+  }
+}
+
 int main(void) {
+  test_pdp_type_commands();
   test_unterminated_raw_line();
   const h2_pal_system_event_vtable_t vtable = {.post = post};
   const h2_pal_system_event_api_t events = {.vtable = &vtable};

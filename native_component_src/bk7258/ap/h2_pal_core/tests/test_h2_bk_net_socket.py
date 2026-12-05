@@ -13,6 +13,7 @@ FAMILY_PROBE = r"""
 #include "h2_bk_net_addr.h"
 #include "net/h2_pal_netif.h"
 #include <assert.h>
+#include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
 #define closesocket close
@@ -29,6 +30,19 @@ static int bk_net_bind_interface(int fd, const h2_pal_netif_ref_t *ref) {
 /* PRODUCTION_SOCKET_OPENERS */
 
 int main(void) {
+  const uint8_t request[8] = {8, 0, 0, 0, 4, 5, 6, 7};
+  const h2_pal_net_addr_t v4 = {.family = H2_PAL_NET_FAMILY_IPV4, .ip = {1, 2, 3, 4}};
+  uint8_t v4_reply[28] = {[0] = 0x45, [3] = 28, [24] = 4, [25] = 5, [26] = 6, [27] = 7};
+  assert(bk_net_echo_reply(v4_reply, sizeof(v4_reply), &v4, &v4, request));
+  assert(!bk_net_echo_reply(v4_reply, sizeof(v4_reply) - 1, &v4, &v4, request));
+  v4_reply[20] = 8;
+  assert(!bk_net_echo_reply(v4_reply, sizeof(v4_reply), &v4, &v4, request));
+  const h2_pal_net_addr_t v6 = {.family = H2_PAL_NET_FAMILY_IPV6, .ip = {0x24, 0x01}};
+  uint8_t v6_reply[48] = {[0] = 0x60, [5] = 8, [40] = 129, [44] = 4, [45] = 5, [46] = 6, [47] = 7};
+  assert(bk_net_echo_reply(v6_reply, sizeof(v6_reply), &v6, &v6, request));
+  assert(!bk_net_echo_reply(v6_reply, sizeof(v6_reply), &v6, &v4, request));
+  v6_reply[47] = 8;
+  assert(!bk_net_echo_reply(v6_reply, sizeof(v6_reply), &v6, &v6, request));
   const h2_pal_net_family_t invalid[] = {
       H2_PAL_NET_FAMILY_ANY, (h2_pal_net_family_t)99,
       (h2_pal_net_family_t)-1};
@@ -149,7 +163,8 @@ class SocketProfiles(unittest.TestCase):
         for start, end in [
             ("static int bk_net_open_socket(", "static int bk_net_bind_interface("),
             ("static int bk_net_udp_open(", "static int bk_net_udp_sendto("),
-            ("static int bk_net_tcp_open(", "static h2_pal_result_t bk_net_tcp_connect(")]:
+            ("static int bk_net_tcp_open(", "static h2_pal_result_t bk_net_tcp_connect("),
+            ("static bool bk_net_echo_reply(", "static h2_pal_result_t bk_net_icmp_echo(")]:
             pieces.append(source[source.index(start):source.index(end)])
         probe = FAMILY_PROBE.replace("/* PRODUCTION_ADDRESS_CONVERSION */", conversions)
         probe = probe.replace("/* PRODUCTION_SOCKET_OPENERS */", "\n".join(pieces))
