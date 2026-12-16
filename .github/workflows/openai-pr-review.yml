@@ -76,8 +76,6 @@ jobs:
         public-contract, portability, lifecycle, security, and validation
         requirements. Report only actionable correctness, regression, and
         test-coverage findings introduced by the pull request.
-    secrets:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
 
   finalize:
     needs: [prepare, review]
