@@ -31,3 +31,8 @@ filegroup(
         "pj_config.mk",
     ],
 )
+
+filegroup(
+    name = "p2_partitions",
+    srcs = ["partitions/bk7258/p2.csv"],
+)

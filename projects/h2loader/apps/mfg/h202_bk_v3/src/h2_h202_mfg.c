@@ -756,50 +756,88 @@ h2_pal_result_t h2_h202_mfg_status(const h2_h202_mfg_t* app,
 
 /* ---- Progress --------------------------------------------------------- */
 
+static int read_progress(const h2_pal_pref_api_t* pref,
+                         const h2_pal_mem_api_t* mem,
+                         h2_loader_mfg_summary_t* summary, int* present) {
+  int rc = h2_loader_mfg_ensure_acceptance_revision(
+      pref, H2_H202_MFG_ITEM_COUNT, H2_H202_MFG_REVISION);
+  if (rc == H2_PAL_OK) rc = h2_loader_mfg_read(pref, mem, summary, present);
+  if (rc == H2_PAL_OK &&
+      (!*present || summary->total != H2_H202_MFG_ITEM_COUNT)) {
+    *present = 0;
+    *summary = (h2_loader_mfg_summary_t){.total = H2_H202_MFG_ITEM_COUNT};
+  }
+  return rc;
+}
+
+h2_pal_result_t h2_h202_mfg_read_sd_pass(const h2_pal_pref_api_t* pref,
+                                         const h2_pal_mem_api_t* mem,
+                                         bool* out_passed) {
+  if (out_passed == NULL) return H2_PAL_ERR_INVALID_ARG;
+  *out_passed = false;
+  h2_loader_mfg_summary_t summary;
+  int present = 0;
+  const int rc = read_progress(pref, mem, &summary, &present);
+  if (rc == H2_PAL_OK)
+    *out_passed = summary.step_status[H2_H202_MFG_SD] == H2_H202_MFG_PASSED;
+  return (h2_pal_result_t)rc;
+}
+
+h2_pal_result_t h2_h202_mfg_record_sd_pass(const h2_pal_pref_api_t* pref,
+                                           const h2_pal_mem_api_t* mem) {
+  h2_loader_mfg_summary_t summary;
+  int present = 0;
+  int rc = read_progress(pref, mem, &summary, &present);
+  if (rc == H2_PAL_OK) {
+    summary.step_status[H2_H202_MFG_SD] = H2_H202_MFG_PASSED;
+    rc = h2_loader_mfg_write(pref, &summary);
+  }
+  return (h2_pal_result_t)rc;
+}
+
+static h2_loader_mfg_summary_t retained_sd_progress(const uint8_t* results) {
+  h2_loader_mfg_summary_t summary = {.total = H2_H202_MFG_ITEM_COUNT};
+  if (results[H2_H202_MFG_SD] == H2_H202_MFG_PASSED) {
+    summary.step_status[H2_H202_MFG_SD] = H2_H202_MFG_PASSED;
+  }
+  return summary;
+}
+
+/* Stage 02 is durable. Consuming or resetting progress restarts at stage 03. */
+static int clear_resumable_progress(const h2_pal_pref_api_t* pref,
+                                    const h2_loader_mfg_summary_t* summary) {
+  const h2_loader_mfg_summary_t retained =
+      retained_sd_progress(summary->step_status);
+  if (memcmp(summary->step_status, retained.step_status,
+             H2_H202_MFG_ITEM_COUNT) == 0)
+    return H2_PAL_OK;
+  return h2_loader_mfg_write(pref, &retained);
+}
+
 void h2_h202_mfg_progress_load(const h2_pal_pref_api_t* pref,
                                const h2_pal_mem_api_t* mem,
                                h2_h202_mfg_restore_t* out) {
   if (out == NULL) return;
   memset(out, 0, sizeof(*out));
-  /* An incompatible revision or total resets the record here. */
-  int rc = h2_loader_mfg_ensure_acceptance_revision(
-      pref, H2_H202_MFG_ITEM_COUNT, H2_H202_MFG_REVISION);
   h2_loader_mfg_summary_t summary;
-  memset(&summary, 0, sizeof(summary));
   int present = 0;
-  if (rc == H2_PAL_OK) rc = h2_loader_mfg_read(pref, mem, &summary, &present);
-  if (rc == H2_PAL_OK && present && summary.total == H2_H202_MFG_ITEM_COUNT) {
+  int rc = read_progress(pref, mem, &summary, &present);
+  if (rc == H2_PAL_OK) rc = clear_resumable_progress(pref, &summary);
+  if (rc == H2_PAL_OK && present) {
     out->present = true;
-    for (unsigned i = 0; i < H2_H202_MFG_ITEM_COUNT; ++i)
-      out->results[i] = summary.step_status[i] <= H2_H202_MFG_FAILED
-                            ? summary.step_status[i]
-                            : H2_H202_MFG_UNTESTED;
+    memcpy(out->results, summary.step_status, H2_H202_MFG_ITEM_COUNT);
   }
-  /* One-shot: clear before any stage runs, so reset or power loss restarts
-   * at stage 03. A failed clear discards what was read. */
-  int cleared = h2_loader_mfg_reset(pref, H2_H202_MFG_ITEM_COUNT);
-  if (rc == H2_PAL_OK) rc = cleared;
-  if (rc != H2_PAL_OK) {
-    memset(out, 0, sizeof(*out));
-    out->error = (h2_pal_result_t)rc;
-  }
+  out->error = (h2_pal_result_t)rc;
 }
 
 h2_pal_result_t h2_h202_mfg_acceptance_gate(h2_loader_t* loader,
                                             const h2_pal_pref_api_t* pref) {
   if (loader == NULL) return H2_PAL_ERR_INVALID_ARG;
-  int rc = h2_loader_mfg_ensure_acceptance_revision(
-      pref, H2_H202_MFG_ITEM_COUNT, H2_H202_MFG_REVISION);
-  if (rc == H2_PAL_OK) {
-    h2_loader_mfg_summary_t summary = {.total = H2_H202_MFG_ITEM_COUNT};
-    int present = 0;
-    rc = h2_loader_mfg_read(pref, loader->config.package.allocator, &summary,
-                            &present);
-    if (rc == H2_PAL_OK) {
-      if (!present) summary.total = H2_H202_MFG_ITEM_COUNT;
-      rc = h2_loader_status_set_mfg(&loader->status, &summary);
-    }
-  }
+  h2_loader_mfg_summary_t summary;
+  int present = 0;
+  int rc =
+      read_progress(pref, loader->config.package.allocator, &summary, &present);
+  if (rc == H2_PAL_OK) rc = h2_loader_status_set_mfg(&loader->status, &summary);
   /* force_command_mode only stops automatic startup; reboot app follows
    * command availability and the live results. */
   loader->force_command_mode = rc != H2_PAL_OK;
@@ -1120,24 +1158,15 @@ h2_pal_result_t h2_h202_mfg_startup_audio_release(
   return H2_PAL_OK;
 }
 
-h2_pal_result_t h2_h202_mfg_startup_feedback(h2_h202_mfg_startup_audio_t* state,
-                                             h2_runtime_t* runtime,
-                                             const h2_h202_mfg_profile_t* p,
-                                             h2_h202_mfg_color_t color,
-                                             h2_h202_mfg_prompt_t prompt) {
-  if (state == NULL || runtime == NULL || p == NULL ||
-      (unsigned)color >= H2_H202_MFG_COLOR_COUNT ||
-      (unsigned)prompt >= H2_H202_MFG_PROMPT_COUNT)
+h2_pal_result_t h2_h202_mfg_startup_audio_play(
+    h2_h202_mfg_startup_audio_t* state, h2_runtime_t* runtime,
+    const h2_h202_mfg_profile_t* p, const h2_h202_mfg_adpcm_t* clip) {
+  if (state == NULL || runtime == NULL || p == NULL || clip == NULL)
     return H2_PAL_ERR_INVALID_ARG;
-  h2_pal_led_color_t pixels[32];
-  unsigned count = p->eye_count < 32u ? p->eye_count : 32u;
-  for (unsigned i = 0; i < count; ++i) pixels[i] = p->colors[color];
-  int light = h2_pal_led_set_frame(runtime->led, p->eyes, pixels, count);
   const h2_pal_audio_api_t* audio = runtime->audio;
-  const h2_h202_mfg_adpcm_t* pcm = &p->prompts[prompt];
   int rc = h2_h202_mfg_startup_audio_release(state);
   if (rc != H2_PAL_OK) return (h2_pal_result_t)rc;
-  rc = pcm->data == NULL || pcm->size == NULL
+  rc = clip->data == NULL || clip->size == NULL
            ? H2_PAL_ERR_NOT_FOUND
            : h2_pal_audio_set_speaker_volume_percent(audio, p->volume_percent);
   if (rc == H2_PAL_OK) {
@@ -1156,10 +1185,28 @@ h2_pal_result_t h2_h202_mfg_startup_feedback(h2_h202_mfg_startup_audio_t* state,
   if (rc == H2_PAL_OK)
     rc = h2_pal_audio_create_track(audio, &config, &state->track);
   if (rc == H2_PAL_OK)
-    rc = h2_h202_mfg_play_adpcm8k(state->track, pcm->data, *pcm->size, NULL,
+    rc = h2_h202_mfg_play_adpcm8k(state->track, clip->data, *clip->size, NULL,
                                   NULL);
-  int cleanup = h2_h202_mfg_startup_audio_release(state);
+  const int cleanup = h2_h202_mfg_startup_audio_release(state);
   if (rc == H2_PAL_OK) rc = cleanup;
+  return (h2_pal_result_t)rc;
+}
+
+h2_pal_result_t h2_h202_mfg_startup_feedback(h2_h202_mfg_startup_audio_t* state,
+                                             h2_runtime_t* runtime,
+                                             const h2_h202_mfg_profile_t* p,
+                                             h2_h202_mfg_color_t color,
+                                             h2_h202_mfg_prompt_t prompt) {
+  if (state == NULL || runtime == NULL || p == NULL ||
+      (unsigned)color >= H2_H202_MFG_COLOR_COUNT ||
+      (unsigned)prompt >= H2_H202_MFG_PROMPT_COUNT)
+    return H2_PAL_ERR_INVALID_ARG;
+  h2_pal_led_color_t pixels[32];
+  unsigned count = p->eye_count < 32u ? p->eye_count : 32u;
+  for (unsigned i = 0; i < count; ++i) pixels[i] = p->colors[color];
+  int light = h2_pal_led_set_frame(runtime->led, p->eyes, pixels, count);
+  const int rc =
+      h2_h202_mfg_startup_audio_play(state, runtime, p, &p->prompts[prompt]);
   char line[80];
   (void)snprintf(line, sizeof(line),
                  "H202_MFG_STARTUP_FEEDBACK prompt=%d eyes=%d audio=%d",
@@ -2043,9 +2090,14 @@ static void run_network(slot_t* slot) {
 static int progress_changed(h2_h202_mfg_service_t* s, const uint8_t* results) {
   if (s->progress_changed == NULL) return H2_PAL_OK;
   h2_loader_mfg_summary_t summary = {.total = H2_H202_MFG_ITEM_COUNT};
-  if (results != NULL)
-    memcpy(summary.step_status, results, H2_H202_MFG_ITEM_COUNT);
+  memcpy(summary.step_status, results, H2_H202_MFG_ITEM_COUNT);
   return s->progress_changed(s->progress_user, &summary);
+}
+
+static int publish_retained_progress(h2_h202_mfg_service_t* s,
+                                     const uint8_t* results) {
+  const h2_loader_mfg_summary_t retained = retained_sd_progress(results);
+  return progress_changed(s, retained.step_status);
 }
 
 static int progress_commit(h2_h202_mfg_service_t* s, const uint8_t* results) {
@@ -2120,11 +2172,15 @@ static void run_reset(slot_t* slot) {
   int rc = operation_lock(slot);
   if (rc == H2_PAL_OK) {
     rc = wait_jobs_released(slot);
+    h2_loader_mfg_summary_t summary;
+    int present = 0;
     if (rc == H2_PAL_OK && !slot_canceled(slot))
-      rc = h2_h202_mfg_progress_clear(s->runtime->pref);
+      rc = read_progress(s->runtime->pref, s->runtime->mem, &summary, &present);
     else if (rc == H2_PAL_OK)
       rc = H2_PAL_ERR_CLOSED;
-    if (rc == H2_PAL_OK) rc = progress_changed(s, NULL);
+    if (rc == H2_PAL_OK)
+      rc = clear_resumable_progress(s->runtime->pref, &summary);
+    if (rc == H2_PAL_OK) rc = publish_retained_progress(s, summary.step_status);
     slog(s, "H202_MFG_RESET clear rc=%d", rc);
     if (rc == H2_PAL_OK) {
       rc = slot_canceled(slot) ? H2_PAL_ERR_CLOSED
@@ -2384,7 +2440,7 @@ h2_pal_result_t h2_h202_mfg_service_start(
   rc = h2_pal_mutex_lock(s->operation_sync, s->operation_mutex);
   if (rc == H2_PAL_OK) {
     h2_h202_mfg_progress_load(runtime->pref, runtime->mem, &s->restore);
-    rc = progress_changed(s, NULL);
+    rc = publish_retained_progress(s, s->restore.results);
     if (rc != H2_PAL_OK) {
       memset(&s->restore, 0, sizeof(s->restore));
       s->restore.error = (h2_pal_result_t)rc;

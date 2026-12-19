@@ -247,6 +247,10 @@ int h2_loader_mfg_ensure_appended_revision(const h2_pal_pref_api_t* pref,
                                            uint32_t previous_revision);
 
 int h2_loader_init(h2_loader_t* loader, const h2_loader_config_t* config);
+/** Use durable Stage with managed packages containing no external data. /dl
+ * is used for staging and the install transaction never opens /data. */
+int h2_loader_init_image_only(h2_loader_t* loader,
+                              const h2_loader_config_t* config);
 /* Call after concurrent command users stop, before reinitializing or releasing
  * loader. */
 void h2_loader_deinit(h2_loader_t* loader);
