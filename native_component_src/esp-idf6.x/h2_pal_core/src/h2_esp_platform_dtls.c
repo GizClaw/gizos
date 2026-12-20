@@ -3,6 +3,7 @@
 #include "h2_pal_unsupported.h"
 
 #include "esp_log.h"
+#include "sdkconfig.h"
 
 #include <limits.h>
 #include <string.h>
@@ -222,6 +223,18 @@ static h2_pal_result_t h2_esp_dtls_generate_identity(
              : H2_PAL_ERR_IO;
 }
 
+static h2_pal_mem_api_t* h2_esp_dtls_allocator(void) {
+  /* h2_esp_platform_default_allocator() requests MALLOC_CAP_8BIT without
+   * MALLOC_CAP_DEFAULT, bypassing CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0 and
+   * preferring internal DIRAM. Keep DTLS session and plaintext buffers in
+   * PSRAM when available so internal DIRAM stays reserved for Wi-Fi/DMA. */
+#if defined(CONFIG_SPIRAM) && CONFIG_SPIRAM
+  return h2_esp_platform_psram_allocator();
+#else
+  return h2_esp_platform_default_allocator();
+#endif
+}
+
 static void h2_esp_dtls_destroy_impl(h2_pal_dtls_session_t* session) {
   if (session == NULL) {
     return;
@@ -234,12 +247,12 @@ static void h2_esp_dtls_destroy_impl(h2_pal_dtls_session_t* session) {
   mbedtls_x509_crt_free(&session->certificate);
   mbedtls_x509write_crt_free(&session->certificate_writer);
   mbedtls_pk_free(&session->private_key);
-  h2_pal_mem_free(h2_esp_platform_default_allocator(), session->plaintext);
+  h2_pal_mem_free(h2_esp_dtls_allocator(), session->plaintext);
   if (!mbedtls_svc_key_id_is_null(session->private_key_id)) {
     (void)psa_destroy_key(session->private_key_id);
   }
   memset(session, 0, sizeof(*session));
-  h2_pal_mem_free(h2_esp_platform_default_allocator(), session);
+  h2_pal_mem_free(h2_esp_dtls_allocator(), session);
 }
 
 static h2_pal_result_t h2_esp_dtls_create(
@@ -247,14 +260,14 @@ static h2_pal_result_t h2_esp_dtls_create(
     h2_pal_dtls_session_t** out_session) {
   (void)user;
   h2_pal_dtls_session_t* session =
-      h2_pal_mem_alloc(h2_esp_platform_default_allocator(), sizeof(*session));
+      h2_pal_mem_alloc(h2_esp_dtls_allocator(), sizeof(*session));
   if (session == NULL) {
     return H2_PAL_ERR_NO_MEMORY;
   }
   memset(session, 0, sizeof(*session));
   session->config = *config;
-  session->plaintext = h2_pal_mem_alloc(h2_esp_platform_default_allocator(),
-                                        config->max_plaintext_size);
+  session->plaintext =
+      h2_pal_mem_alloc(h2_esp_dtls_allocator(), config->max_plaintext_size);
   if (session->plaintext == NULL) {
     h2_esp_dtls_destroy_impl(session);
     return H2_PAL_ERR_NO_MEMORY;

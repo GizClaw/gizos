@@ -15,6 +15,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_crt_bundle.h"
+#include "sdkconfig.h"
 #include "h2_esp_platform_net_tls_verify.h"
 
 #include <mbedtls/ssl.h>
@@ -87,10 +88,23 @@ static size_t s_esp_resolver_count;
 static uint64_t esp_net_now_ms(void);
 static uint32_t esp_net_timeout_remaining_ms(uint64_t deadline_ms);
 
+static h2_pal_mem_api_t* esp_net_allocator(void) {
+  /* h2_esp_platform_default_allocator() requests MALLOC_CAP_8BIT without
+   * MALLOC_CAP_DEFAULT, bypassing CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0 and
+   * preferring internal DIRAM. Keep TLS socket tables, temporary PEM copies,
+   * and DNS resolver state in PSRAM when available; FreeRTOS mutex/semaphore
+   * handles and StaticSemaphore_t storage stay in internal RAM. */
+#if defined(CONFIG_SPIRAM) && CONFIG_SPIRAM
+  return h2_esp_platform_psram_allocator();
+#else
+  return h2_esp_platform_default_allocator();
+#endif
+}
+
 static void esp_net_tls_init(void) {
   if (s_esp_tls_sync == NULL) {
     esp_net_tls_sync_t* sync =
-        h2_pal_mem_alloc(h2_esp_platform_default_allocator(), sizeof(*sync));
+        h2_pal_mem_alloc(esp_net_allocator(), sizeof(*sync));
     if (sync == NULL) {
       return;
     }
@@ -112,7 +126,7 @@ static void esp_net_tls_init(void) {
       if (sync->registry_mutex != NULL) {
         vSemaphoreDelete(sync->registry_mutex);
       }
-      h2_pal_mem_free(h2_esp_platform_default_allocator(), sync);
+      h2_pal_mem_free(esp_net_allocator(), sync);
       return;
     }
     s_esp_tls_sockets = sync->sockets;
@@ -345,8 +359,8 @@ static h2_pal_result_t esp_net_tls_load_ca(
   if (config->root_ca_pem_len == SIZE_MAX) {
     return H2_PAL_ERR_INVALID_ARG;
   }
-  uint8_t* pem = h2_pal_mem_alloc(h2_esp_platform_default_allocator(),
-                                  config->root_ca_pem_len + 1u);
+  uint8_t* pem =
+      h2_pal_mem_alloc(esp_net_allocator(), config->root_ca_pem_len + 1u);
   if (pem == NULL) {
     return H2_PAL_ERR_NO_MEMORY;
   }
@@ -354,7 +368,7 @@ static h2_pal_result_t esp_net_tls_load_ca(
   pem[config->root_ca_pem_len] = '\0';
   int result =
       mbedtls_x509_crt_parse(&socket->ca, pem, config->root_ca_pem_len + 1u);
-  h2_pal_mem_free(h2_esp_platform_default_allocator(), pem);
+  h2_pal_mem_free(esp_net_allocator(), pem);
   if (result != 0) {
     return H2_PAL_ERR_FORMAT;
   }
@@ -733,7 +747,7 @@ static void esp_net_resolver_destroy(esp_net_resolver_t* resolver) {
   if (resolver->lock != NULL) {
     vSemaphoreDelete(resolver->lock);
   }
-  h2_pal_mem_free(h2_esp_platform_default_allocator(), resolver);
+  h2_pal_mem_free(esp_net_allocator(), resolver);
   esp_net_resolver_release();
 }
 
@@ -778,7 +792,7 @@ static h2_pal_result_t esp_net_resolve_start_family(
     return H2_PAL_ERR_NO_MEMORY;
   }
   esp_net_resolver_t* resolver = (esp_net_resolver_t*)h2_pal_mem_alloc(
-      h2_esp_platform_default_allocator(), sizeof(*resolver) + host_len + 1u);
+      esp_net_allocator(), sizeof(*resolver) + host_len + 1u);
   if (resolver == NULL) {
     esp_net_resolver_release();
     return H2_PAL_ERR_NO_MEMORY;
