@@ -1059,10 +1059,10 @@ static int test_connection_deadlines(void) {
   } cases[] = {
       {.name = "long stream uses finite connection default",
        .total_ms = INT_MAX,
-       .tls_ms = 15001u,
+       .tls_ms = 30001u,
        .result = H2_PAL_ERR_TIMEOUT,
-       .elapsed_ms = 15000u,
-       .tls_budget = 15000u,
+       .elapsed_ms = 30000u,
+       .tls_budget = 30000u,
        .sockets = 1},
       {.name = "provider connection default",
        .total_ms = 1000,
