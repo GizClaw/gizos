@@ -155,14 +155,6 @@ static int board_mount_file_point(void* user, const char* path) {
 }
 #endif
 
-#ifndef H2_H202_LOADER_CLEAR_DATA
-#define H2_H202_LOADER_CLEAR_DATA board_clear_data
-static int board_clear_data(void* user, const char* path) {
-  (void)user;
-  return h2_pal_fs_clear(&s_h2loader_fs, path);
-}
-#endif
-
 static int try_mount_file_point(const char* stage, const char* path) {
   int rc;
 
@@ -188,10 +180,6 @@ static int try_mount_startup_file_points(void) {
 
   s_h2loader_mount_in_progress = 1;
   rc = try_mount_file_point("mount_dl", "/dl");
-
-  if (rc == H2_PAL_OK) {
-    rc = try_mount_file_point("mount_data", "/data");
-  }
   if (rc == H2_PAL_OK) {
     s_h2loader_file_points_ready = 1;
     clear_startup_error();
@@ -349,8 +337,6 @@ static void h2loader_startup_worker(void* user) {
                       .abort = command_digest_abort,
                   },
               .app_entry_path = "app/bk/app_ab_crc.rbl",
-
-              .clear_data = H2_H202_LOADER_CLEAR_DATA,
           },
       .pref = s_runtime->pref,
       .power = h2_bk_platform_power_api(),
@@ -459,7 +445,7 @@ static void h2loader_startup_worker(void* user) {
     wait_forever();
   }
 
-  rc = h2_loader_init(&s_h2loader, &config);
+  rc = h2_loader_init_image_only(&s_h2loader, &config);
   if (rc != H2_PAL_OK) {
     (void)h2_pal_mutex_unlock(s_runtime->sync, s_h2loader_operation_mutex);
     record_startup_error("loader_init", rc);
@@ -589,7 +575,7 @@ static void h2loader_startup_worker(void* user) {
 static int loader_runtime_config(h2_runtime_config_t* config) {
   int rc = h2_bk7258_board_init();
   if (rc != H2_PAL_OK) return rc;
-  rc = h2_bk7258_board_fs_init(&s_h2loader_fs);
+  rc = h2_h202_board_stage_fs_init(&s_h2loader_fs, H2_BK7258_DL_MOUNT_PATH);
   if (rc == H2_PAL_OK) rc = h2_bk_platform_boot_startup();
   if (rc != H2_PAL_OK) return rc;
   *config = (h2_runtime_config_t){

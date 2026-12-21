@@ -146,7 +146,9 @@ cc_test(
         ":launcher_test_source",
         "//boards/haivivi/h202_bk_v3/bk7258:loader_headers",
         "//libs/h2loader/device",
+        "//libs/h2loader/host",
         "//libs/sync/atomic/providers/c11",
+        "//libs/testing:testing_pal",
         "//projects/h2loader/apps/mfg/h202_bk_v3:mfg",
     ],
 )

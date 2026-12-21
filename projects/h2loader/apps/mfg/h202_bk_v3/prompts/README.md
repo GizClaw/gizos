@@ -39,9 +39,10 @@ The retry instruction is stored once: the player appends `retry` after each
 | `incomplete.pcm` | 检测未全部通过，请关机后重新开机复测。 | Same |
 | `unsaved.pcm` | 关机失败，进度未保存。 | 关机失败，进度未保存。单击肚子上的按键重试关机。 |
 | `poweroff_failed.pcm` | 进度已保存，关机执行失败。 | 进度已保存，关机执行失败。单击肚子上的按键重试关机。 |
-| `sd_insert.pcm` | 请插入SD卡。 | Same |
-| `sd_passed.pcm` | SD卡检测成功。 | Same |
-| `sd_failed.pcm` | SD卡检测失败，请重新插卡。 | Same |
+| `tf_insert.pcm` | 请插入 TF 卡。 | Same |
+| `tf_remove.pcm` | 请拔出 TF 卡。 | Same |
+| `tf_passed.pcm` | TF 卡检测成功。 | Same |
+| `tf_failed.pcm` | TF 卡检测失败，请重新插卡。 | Same |
 | `retry.pcm` | 单击肚子上的按键重试。 | Tail only |
 | `retry_poweroff.pcm` | 单击肚子上的按键重试关机。 | Tail only |
 

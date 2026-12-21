@@ -291,11 +291,20 @@ unsigned h2_h202_mfg_stage_of(h2_h202_mfg_item_t item);
 
 /** Revision bound to the eleven results by
  * h2_loader_mfg_ensure_acceptance_revision. Change it with the criteria. */
-#define H2_H202_MFG_REVISION 0x20300001u
+#define H2_H202_MFG_REVISION 0x20300002u
 
-/** Boot: bind revision, read, then reset the one-shot record before any stage
- * runs. The caller holds the Loader operation mutex. Never fails: errors are
- * reported in out->error with results discarded. */
+/** Read or record the SD pass in the current acceptance record. The caller
+ * holds the Loader operation mutex. Record only after the board check passes.
+ */
+h2_pal_result_t h2_h202_mfg_read_sd_pass(const h2_pal_pref_api_t* pref,
+                                         const h2_pal_mem_api_t* mem,
+                                         bool* out_passed);
+h2_pal_result_t h2_h202_mfg_record_sd_pass(const h2_pal_pref_api_t* pref,
+                                           const h2_pal_mem_api_t* mem);
+
+/** Boot: bind revision, read, and consume the one-shot results, retaining
+ * a passed stage 02. The caller holds the Loader operation mutex. Storage
+ * errors are reported in out->error with restored results discarded. */
 void h2_h202_mfg_progress_load(const h2_pal_pref_api_t* pref,
                                const h2_pal_mem_api_t* mem,
                                h2_h202_mfg_restore_t* out);
@@ -306,7 +315,7 @@ void h2_h202_mfg_progress_load(const h2_pal_pref_api_t* pref,
  * Loader recovery stays available. The caller holds the operation mutex. */
 h2_pal_result_t h2_h202_mfg_acceptance_gate(h2_loader_t* loader,
                                             const h2_pal_pref_api_t* pref);
-/** Drop the saved record, as the Record + power gesture requests. */
+/** Invalidate the entire saved acceptance record, including stage 02. */
 h2_pal_result_t h2_h202_mfg_progress_clear(const h2_pal_pref_api_t* pref);
 h2_pal_result_t h2_h202_mfg_progress_commit(
     const h2_pal_pref_api_t* pref,
@@ -497,6 +506,12 @@ typedef struct h2_h202_mfg_startup_audio {
  */
 h2_pal_result_t h2_h202_mfg_startup_audio_release(
     h2_h202_mfg_startup_audio_t* state);
+
+/** Play a startup clip using the profile's speaker settings. Retries pending
+ * audio cleanup before playback. Only the entry task uses this state. */
+h2_pal_result_t h2_h202_mfg_startup_audio_play(
+    h2_h202_mfg_startup_audio_t* state, h2_runtime_t* runtime,
+    const h2_h202_mfg_profile_t* profile, const h2_h202_mfg_adpcm_t* clip);
 
 /** Set the eyes and play a startup prompt on the entry task. Retries pending
  * audio cleanup before starting playback. Playback errors do not block UART. */
