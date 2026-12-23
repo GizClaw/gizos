@@ -19,8 +19,13 @@ typedef struct {
 
 static inline int h2_modem_handshake_open(const h2_modem_handshake_ops_t* ops,
                                           void* user, int timeout_error) {
+  /* Deep sleep keeps CMUX active at the high baud so physical MAIN_RI stays
+   * enabled. Send 27.010 CLD before probing at the high baud so warm wakes
+   * return to plain AT without waiting out failed bare AT probes. */
+  ops->send_cld(user);
   int rc = ops->probe_high(user, 3u);
   if (ops->aborted(user)) return rc;
+  ops->report(user, true, rc);
   if (rc != 0) {
     ops->send_cld(user);
     rc = ops->probe_high(user, 2u);

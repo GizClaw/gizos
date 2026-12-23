@@ -84,55 +84,55 @@ static void check(fixture_t f, int expected, const char* sequence,
 }
 
 int main(void) {
-  /* RI/high-rate answer: preserve the session, no cold boot work. */
-  check((fixture_t){.powered = true}, 0, "HrWQ", 0, true);
-  check((fixture_t){.powered = true, .high = {TIMEOUT, 0}}, 0, "HCHcrWQ", 0,
+  /* RI/high-rate answer: CLD exits retained CMUX immediately, no cold work. */
+  check((fixture_t){.powered = true}, 0, "CHcrWQ", 0, true);
+  check((fixture_t){.powered = true, .high = {TIMEOUT, 0}}, 0, "CHcCHcrWQ", 0,
         true);
-  check((fixture_t){.powered = true, .high = {TIMEOUT, TIMEOUT}}, 0, "HCHcLrFQ",
-        0, true);
+  check((fixture_t){.powered = true, .high = {TIMEOUT, TIMEOUT}}, 0,
+        "CHcCHcLrFQ", 0, true);
   /* Silent probes: one real cycle, cold-ready, then fresh configuration. */
   check(
       (fixture_t){.powered = true, .high = {TIMEOUT, TIMEOUT}, .low = TIMEOUT},
-      0, "HCHcLrOIBbFQ", 1, true);
+      0, "CHcCHcLrOIBbFQ", 1, true);
   check((fixture_t){.powered = true,
                     .high = {TIMEOUT, TIMEOUT},
                     .low = TIMEOUT,
                     .cold = TIMEOUT},
-        TIMEOUT, "HCHcLrOIBbO", 1, false);
+        TIMEOUT, "CHcCHcLrOIBbO", 1, false);
   /* Probe responds, QSCLK times out: recover once, including cold boot work. */
-  check((fixture_t){.powered = true, .qsclk = {TIMEOUT, 0}}, 0, "HrWQOIBbFQ", 1,
-        true);
+  check((fixture_t){.powered = true, .qsclk = {TIMEOUT, 0}}, 0, "CHcrWQOIBbFQ",
+        1, true);
   check((fixture_t){.powered = true, .qsclk = {TIMEOUT, 0}, .cold = FAILURE},
-        FAILURE, "HrWQOIBbO", 1, false);
+        FAILURE, "CHcrWQOIBbO", 1, false);
   /* Both triggers must enforce at most one cycle per open. The caller retains
    * its existing transport cleanup when QSCLK fails after a successful cycle.
    */
   check((fixture_t){.powered = true, .qsclk = {TIMEOUT, TIMEOUT}}, TIMEOUT,
-        "HrWQOIBbFQ", 1, true);
+        "CHcrWQOIBbFQ", 1, true);
   check((fixture_t){.powered = true,
                     .high = {TIMEOUT, TIMEOUT},
                     .low = TIMEOUT,
                     .qsclk = {TIMEOUT, 0}},
-        TIMEOUT, "HCHcLrOIBbFQ", 1, true);
-  check((fixture_t){.powered = true, .qsclk = {FAILURE, 0}}, FAILURE, "HrWQ", 0,
-        true);
+        TIMEOUT, "CHcCHcLrOIBbFQ", 1, true);
+  check((fixture_t){.powered = true, .qsclk = {FAILURE, 0}}, FAILURE, "CHcrWQ",
+        0, true);
   /* Exhausted open budget is not a completed silent probe/AT timeout. */
   check(
       (fixture_t){
           .powered = true, .high = {TIMEOUT, TIMEOUT}, .abort_stage = 'H'},
-      TIMEOUT, "H", 0, true);
+      TIMEOUT, "CH", 0, true);
   check((fixture_t){.powered = true,
                     .high = {TIMEOUT, TIMEOUT},
                     .low = TIMEOUT,
                     .abort_stage = 'L'},
-        TIMEOUT, "HCHcL", 0, true);
+        TIMEOUT, "CHcCHcL", 0, true);
   check((fixture_t){.powered = true, .qsclk = {TIMEOUT, 0}, .abort_stage = 'Q'},
-        TIMEOUT, "HrWQ", 0, true);
+        TIMEOUT, "CHcrWQ", 0, true);
   /* Failed rail operations must attempt cleanup, without a second cycle. */
   check((fixture_t){.powered = true, .qsclk = {TIMEOUT, 0}, .power_error = 2},
-        FAILURE, "HrWQOIbO", 1, false);
+        FAILURE, "CHcrWQOIbO", 1, false);
   check((fixture_t){.powered = true, .qsclk = {TIMEOUT, 0}, .power_error = 1},
-        FAILURE, "HrWQObO", 1, true);
+        FAILURE, "CHcrWQObO", 1, true);
   puts("15 handshake regression cases passed");
   return 0;
 }

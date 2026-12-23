@@ -134,10 +134,12 @@ static inline int h2_zero_esp_modem_dtr_gate(
 }
 
 /* Terminal board sequence; each step returns zero on success. Command waits
- * live here in prepare, never in the supervisor's GPIO-only commit. */
+ * live here in prepare, never in the supervisor's GPIO-only commit.
+ * Keep CMUX active across deep sleep: exiting CMUX on EC800M suppresses
+ * physical MAIN_RI pulses on incoming calls, while wakeup handshake sends
+ * 27.010 CLD to return immediately to plain AT mode. */
 typedef struct {
   int (*close_ppp)(void);
-  int (*exit_cmux)(void);
   int (*ri_wake)(void);
   int (*quiet_urcs)(const char* command);
   int (*qsclk)(const char* command);
@@ -147,8 +149,6 @@ typedef struct {
 static inline int h2_zero_esp_modem_sleep_prepare(
     const h2_zero_esp_modem_sleep_ops_t* ops) {
   int rc = ops->close_ppp();
-  const int cmux_rc = ops->exit_cmux();
-  if (rc == 0) rc = cmux_rc;
   const int ri_rc = ops->ri_wake();
   if (rc == 0) rc = ri_rc;
   /* Keep SIM and incoming-call RI notifications active in standby. */

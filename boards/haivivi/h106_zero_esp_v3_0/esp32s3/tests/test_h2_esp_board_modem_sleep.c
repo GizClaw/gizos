@@ -15,7 +15,6 @@ static int record(char stage) {
   return stage == fail ? -1 : 0;
 }
 static int ppp(void) { return record('P'); }
-static int exit_cmux(void) { return record('C'); }
 static int ri(void) { return record('R'); }
 static int qsclk(const char* command) {
   assert(strcmp(command, "AT+QSCLK=1") == 0);
@@ -253,27 +252,26 @@ int main(void) {
   test_prepared_session_rejects_late_operations();
   test_data_channel();
   test_dtr();
-  const h2_zero_esp_modem_sleep_ops_t ops = {ppp,   exit_cmux, ri,
-                                             quiet, qsclk,     drain_tx};
+  const h2_zero_esp_modem_sleep_ops_t ops = {ppp, ri, quiet, qsclk, drain_tx};
   assert(h2_zero_esp_modem_sleep_prepare(&ops) == 0);
-  assert(strcmp(sequence, "PCRUSQT") == 0);
+  assert(strcmp(sequence, "PRUSQT") == 0);
   count = 0;
   qsclk_failures = 1u;
   assert(h2_zero_esp_modem_sleep_prepare(&ops) == 0);
-  assert(strcmp(sequence, "PCRUSQQT") == 0);
+  assert(strcmp(sequence, "PRUSQQT") == 0);
   count = 0;
   fail = 'Q';
   assert(h2_zero_esp_modem_sleep_prepare(&ops) == -1);
-  assert(strcmp(sequence, "PCRUSQQT") == 0);
+  assert(strcmp(sequence, "PRUSQQT") == 0);
   const char quiet_failures[] = {'U', 'S'};
   for (unsigned i = 0; i < sizeof(quiet_failures); ++i) {
     count = 0;
     fail = quiet_failures[i];
     assert(h2_zero_esp_modem_sleep_prepare(&ops) == 0);
-    assert(strcmp(sequence, "PCRUSQT") == 0);
+    assert(strcmp(sequence, "PRUSQT") == 0);
   }
-  const char* prefixes[] = {"PCRUSQT", "PCRUSQT", "PCRUSQT", "PCRUSQT"};
-  const char failures[] = {'P', 'C', 'R', 'T'};
+  const char* prefixes[] = {"PRUSQT", "PRUSQT", "PRUSQT"};
+  const char failures[] = {'P', 'R', 'T'};
   for (unsigned i = 0; i < sizeof(failures); ++i) {
     count = 0;
     fail = failures[i];
@@ -285,6 +283,6 @@ int main(void) {
   fail = 'P';
   qsclk_failures = 2u;
   assert(h2_zero_esp_modem_sleep_prepare(&ops) == -1);
-  assert(strcmp(sequence, "PCRUSQQT") == 0);
+  assert(strcmp(sequence, "PRUSQQT") == 0);
   return 0;
 }

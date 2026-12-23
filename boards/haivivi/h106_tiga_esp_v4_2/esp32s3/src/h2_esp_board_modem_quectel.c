@@ -1677,27 +1677,6 @@ static int sleep_close_ppp(void) {
   return rc == H2_PAL_ERR_TIMEOUT ? modem_dtr_ready() : rc;
 }
 
-static int sleep_exit_cmux(void) {
-  const TickType_t start = xTaskGetTickCount();
-  ESP_LOGW(TAG,
-           "H2_BOARD_DEEP_SLEEP stage=exit_cmux_begin elapsed_ms=0 cmux=%d",
-           s_cmux_enabled);
-  /* data_close already leaves the data DLCI in command mode. Repeating
-   * MANUAL_COMMAND runs SDK exit_data again (30 s PPP + 2 s text wait). */
-  esp_err_t err = s_cmux_enabled
-                      ? modem_set_mode(s_dce, ESP_MODEM_MODE_CMUX_MANUAL_EXIT)
-                      : ESP_OK;
-  if (err == ESP_OK) {
-    s_cmux_enabled = false;
-    s_ppp_data_mode = false;
-    tiga_modem_rx_set_source(TIGA_MODEM_RX_UART);
-  }
-  ESP_LOGW(TAG, "H2_BOARD_DEEP_SLEEP stage=exit_cmux rc=%d elapsed_ms=%lu",
-           (int)err,
-           (unsigned long)((xTaskGetTickCount() - start) * portTICK_PERIOD_MS));
-  return map_esp_error(err);
-}
-
 static int sleep_quiet_urcs(const char* command) {
   const TickType_t start = xTaskGetTickCount();
   char response[H2_TIGA_ESP_MODEM_AT_RESPONSE_SIZE] = {0};
@@ -1714,8 +1693,12 @@ static int sleep_quiet_urcs(const char* command) {
 static int sleep_ri_wake(void) {
   const TickType_t start = xTaskGetTickCount();
   char response[H2_TIGA_ESP_MODEM_AT_RESPONSE_SIZE] = {0};
+  /* While CMUX stays active across deep sleep, keep its CMUX2 URC port intact
+   * instead of forcing uart1. */
   esp_err_t err =
-      tiga_modem_at("AT+QURCCFG=\"urcport\",\"uart1\"", response, 500u);
+      s_cmux_enabled
+          ? ESP_OK
+          : tiga_modem_at("AT+QURCCFG=\"urcport\",\"uart1\"", response, 500u);
   const esp_err_t ring_rc =
       tiga_modem_at("AT+QCFG=\"urc/ri/ring\",\"pulse\",2000,1", response, 500u);
   if (err == ESP_OK) err = ring_rc;
@@ -1797,7 +1780,6 @@ static h2_pal_result_t modem_prepare_sleep_locked(void) {
   if (wake_rc != H2_PAL_OK) return wake_rc;
   const h2_tiga_modem_sleep_ops_t ops = {
       .close_ppp = sleep_close_ppp,
-      .exit_cmux = sleep_exit_cmux,
       .ri_wake = sleep_ri_wake,
       .quiet_urcs = sleep_quiet_urcs,
       .qsclk = sleep_qsclk,
@@ -2041,8 +2023,10 @@ static int modem_handshake_probe_high(void* user, unsigned attempts) {
 
 static void modem_handshake_send_cld(void* user) {
   (void)user;
-  /* A reset can leave the powered module inside CMUX. */
+  /* Deep sleep or reset can leave the powered module inside CMUX at the high
+   * baud. */
   static const uint8_t cld[] = {0xF9, 0x03, 0xEF, 0x05, 0xC3, 0x01, 0xF2, 0xF9};
+  s_modem_baud = H2_TIGA_ESP_MODEM_CMUX_BAUD;
   if (uart_set_baudrate(H2_TIGA_ESP_MODEM_UART, s_modem_baud) == ESP_OK) {
     (void)uart_write_bytes(H2_TIGA_ESP_MODEM_UART, cld, sizeof(cld));
     (void)uart_wait_tx_done(H2_TIGA_ESP_MODEM_UART, pdMS_TO_TICKS(100u));
