@@ -338,12 +338,18 @@ jobs:
         timeout-minutes: 7
         shell: bash
         run: |
+          if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]] &&
+              package_status="$(dpkg-query --show --showformat='${db:Status-Status}\n' libtinfo5 2>/dev/null)" &&
+              [[ "$package_status" == installed ]]; then
+            echo "Using libtinfo5 installed on the runner"
+            exit 0
+          fi
           curl --fail --location --silent --show-error \
             --retry 4 --retry-all-errors --connect-timeout 15 --max-time 60 \
-            https://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.3_amd64.deb \
+            https://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.4_amd64.deb \
             --output "$RUNNER_TEMP/libtinfo5.deb"
           printf '%s  %s\n' \
-            4df4288404108f1a156d014e8764a064e977e34e6d44931ab60451694c03c90d \
+            ced0914b02b9ea9b1a221c1d273eb454dbb2630a9a2976043044a99be5495a28 \
             "$RUNNER_TEMP/libtinfo5.deb" | sha256sum --check --strict
           sudo apt-get install --yes "$RUNNER_TEMP/libtinfo5.deb"
 
@@ -471,7 +477,7 @@ jobs:
     name: ${{ matrix.name }}
     needs: private-dependencies
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       actions: read
       contents: read
@@ -681,7 +687,7 @@ jobs:
     name: BK7258 / Build
     needs: private-dependencies
     runs-on: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && !inputs.checkout_sha) || (inputs.orbstack_pr && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && 'gizclaw-orbstack-amd64' || 'ubuntu-24.04' }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       actions: read
       contents: read
