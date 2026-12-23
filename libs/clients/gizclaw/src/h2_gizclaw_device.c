@@ -192,6 +192,16 @@ static bool sha_equal(const char* a, const char* b) {
   return true;
 }
 static void changed(h2_gizclaw_device_t* d) { d->dirty = true; }
+static void clear_player_error_locked(h2_gizclaw_device_t* d) {
+  d->status.has_error_code = false;
+  d->status.has_error_message = false;
+  d->status.error_code[0] = '\0';
+  d->status.error_message[0] = '\0';
+}
+static void set_player_state_locked(h2_gizclaw_device_t* d, const char* state) {
+  strcpy(d->status.state, state);
+  if (strcmp(state, "error") != 0) clear_player_error_locked(d);
+}
 static int player_reply(h2_gizclaw_device_t* d,
                         h2_gizclaw_rpc_provider_response_t* out) {
   gizclaw_rpc_v1_ClientDeviceAudioPlayerGetResponse reply = {0};
@@ -206,7 +216,7 @@ static int player_reply(h2_gizclaw_device_t* d,
 static void cancel_play_locked(h2_gizclaw_device_t* d) {
   d->playing = false;
   h2_atomic_fetch_add(&d->generation, 1u);
-  strcpy(d->status.state, "stopped");
+  set_player_state_locked(d, "stopped");
   changed(d);
 }
 static void response_complete(void* user, int result);
@@ -230,7 +240,6 @@ static int playlist_apply_locked(h2_gizclaw_device_t* d, bool append,
     d->status.has_current_index = false;
     d->status.position_ms = 0;
     d->status.has_duration_ms = false;
-    d->status.has_error_code = d->status.has_error_message = false;
   }
   memcpy(d->playlist->items + offset, d->incoming->items,
          d->incoming->items_count * sizeof(d->incoming->items[0]));
@@ -323,8 +332,7 @@ static int player_rpc(h2_gizclaw_device_t* d, int method,
     d->start_ms = 0;
     d->status.position_ms = 0;
     d->status.has_duration_ms = false;
-    d->status.has_error_code = d->status.has_error_message = false;
-    strcpy(d->status.state, "buffering");
+    set_player_state_locked(d, "buffering");
     changed(d);
     unlock(d);
   } else if (method == H2_GIZCLAW_TOOL_AUDIOPLAYER_MODE_SET) {
@@ -823,6 +831,9 @@ static void report_player(h2_gizclaw_device_t* d) {
   status = d->status;
   d->dirty = false;
   unlock(d);
+  const bool is_error = strcmp(status.state, "error") == 0;
+  const bool has_error_code = is_error && status.has_error_code;
+  const bool has_error_message = is_error && status.has_error_message;
   h2_gizclaw_telemetry_observation_t observation = {
       .kind = H2_GIZCLAW_TELEMETRY_AUDIOPLAYER,
       .value.audioplayer =
@@ -836,10 +847,13 @@ static void report_player(h2_gizclaw_device_t* d) {
               .duration_ms = status.duration_ms,
               .playlist_length = status.playlist_length,
               .playlist_revision = status.playlist_revision,
-              .has_error_code = status.has_error_code,
-              .error_code = text_span(status.error_code),
-              .has_error_message = status.has_error_message,
-              .error_message = text_span(status.error_message),
+              .has_error_code = has_error_code,
+              .error_code = has_error_code ? text_span(status.error_code)
+                                           : (h2_gizclaw_str_t){0},
+              .has_error_message = has_error_message,
+              .error_message = has_error_message
+                                   ? text_span(status.error_message)
+                                   : (h2_gizclaw_str_t){0},
           },
   };
   if (++d->sequence == 0) ++d->sequence;
@@ -1098,7 +1112,7 @@ static h2_pal_result_t audio_stream_read(void* user, uint8_t* out,
     }
     download->ready = false;
     bool changed = download->music && strcmp(d->status.state, "buffering") != 0;
-    if (changed) strcpy(d->status.state, "buffering");
+    if (changed) set_player_state_locked(d, "buffering");
     size_t count = download->count;
     unlock(d);
     if (changed) report_player(d);
@@ -1312,7 +1326,7 @@ static int output_frame(player_output_t* o) {
       (o->origin_bytes + o->source_bytes - o->queued_source) / 32u;
   lock(d);
   if (o->music && !interrupted(d)) {
-    strcpy(d->status.state, "playing");
+    set_player_state_locked(d, "playing");
     d->status.position_ms = position_ms;
   }
   unlock(d);
@@ -1861,14 +1875,14 @@ static void device_worker(void* user) {
               d->status.current_index = next ? d->status.current_index + 1 : 0;
             d->status.position_ms = 0;
             d->status.has_duration_ms = false;
-            strcpy(d->status.state, "buffering");
+            set_player_state_locked(d, "buffering");
           } else {
             d->playing = false;
-            strcpy(d->status.state, "ended");
+            set_player_state_locked(d, "ended");
           }
         } else {
           d->playing = false;
-          strcpy(d->status.state, "error");
+          set_player_state_locked(d, "error");
           d->status.has_error_code = d->status.has_error_message = true;
           (void)snprintf(d->status.error_code, sizeof(d->status.error_code),
                          "pal:%d", rc);
@@ -1965,7 +1979,7 @@ h2_pal_result_t h2_gizclaw_device_init_internal(h2_gizclaw_service_t* service) {
     h2_pal_mem_free(config->allocator, d);
     return H2_PAL_ERR_NO_MEMORY;
   }
-  strcpy(d->status.state, "stopped");
+  set_player_state_locked(d, "stopped");
   strcpy(d->status.repeat, "off");
   const h2_pal_mutex_config_t mutex = {.name = "gizclaw-device",
                                        .allocator = config->allocator};
@@ -2120,9 +2134,8 @@ h2_pal_result_t h2_gizclaw_player_play(h2_gizclaw_service_t* service,
     d->status.current_index = 0;
     d->status.position_ms = 0;
     d->status.has_duration_ms = false;
-    d->status.has_error_code = d->status.has_error_message = false;
     strcpy(d->status.repeat, "off");
-    strcpy(d->status.state, "buffering");
+    set_player_state_locked(d, "buffering");
     d->playing = true;
     changed(d);
   }
@@ -2172,8 +2185,7 @@ h2_pal_result_t h2_gizclaw_player_play_index_at(h2_gizclaw_service_t* service,
     d->start_ms = start_ms;
     d->status.position_ms = d->durations[index] ? start_ms : 0;
     d->status.has_duration_ms = false;
-    d->status.has_error_code = d->status.has_error_message = false;
-    strcpy(d->status.state, "buffering");
+    set_player_state_locked(d, "buffering");
     d->playing = true;
     changed(d);
   }
