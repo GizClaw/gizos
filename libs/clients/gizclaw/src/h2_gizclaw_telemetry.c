@@ -150,10 +150,31 @@ static bool system_valid(const h2_gizclaw_telemetry_system_t* value) {
                      H2_GIZCLAW_TELEMETRY_VERSION_MAX));
 }
 
+static bool span_equals(h2_gizclaw_str_t value, const char* expected) {
+  const size_t len = strlen(expected);
+  return value.data != NULL && value.len == len &&
+         memcmp(value.data, expected, len) == 0;
+}
+
 static bool audioplayer_valid(const h2_gizclaw_telemetry_audioplayer_t* v) {
-  return span_valid(v->state, 16u) && span_valid(v->repeat, 4u) &&
-         v->playlist_length <= 32u &&
+  const bool is_stopped = span_equals(v->state, "stopped");
+  const bool is_buffering = span_equals(v->state, "buffering");
+  const bool is_playing = span_equals(v->state, "playing");
+  const bool is_ended = span_equals(v->state, "ended");
+  const bool is_error = span_equals(v->state, "error");
+  const bool valid_state =
+      is_stopped || is_buffering || is_playing || is_ended || is_error;
+  const bool valid_repeat = span_equals(v->repeat, "off") ||
+                            span_equals(v->repeat, "one") ||
+                            span_equals(v->repeat, "all");
+  const uint64_t max_exact_integer = (1ull << 53) - 1ull;
+  return valid_state && valid_repeat && v->playlist_length <= 32u &&
          (!v->has_current_index || v->current_index < v->playlist_length) &&
+         ((!is_playing && !is_buffering) || v->has_current_index) &&
+         v->position_ms <= max_exact_integer &&
+         (!v->has_duration_ms || (v->duration_ms <= max_exact_integer &&
+                                  v->position_ms <= v->duration_ms)) &&
+         (is_error || (!v->has_error_code && !v->has_error_message)) &&
          (!v->has_error_code || span_valid(v->error_code, 128u)) &&
          (!v->has_error_message || span_valid(v->error_message, 512u));
 }

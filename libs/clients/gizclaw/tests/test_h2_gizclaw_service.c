@@ -6413,6 +6413,300 @@ static int ota_telemetry_capture(void* user,
     assert(frame->ota.error_message.data[i] == 'x');
   return GZC_ERR_WOULD_BLOCK;
 }
+typedef struct player_error_telemetry_state {
+  pthread_mutex_t mutex;
+  bool block_http;
+  unsigned error_frames;
+  unsigned stopped_frames;
+  unsigned buffering_frames;
+  bool invalid_non_error;
+} player_error_telemetry_state_t;
+
+static int player_error_http(void* user, const h2_pal_http_request_t* request,
+                             h2_pal_http_response_t* response) {
+  player_error_telemetry_state_t* state = user;
+  memset(response, 0, sizeof(*response));
+  for (unsigned i = 0; i < 3000; ++i) {
+    pthread_mutex_lock(&state->mutex);
+    const bool block = state->block_http;
+    pthread_mutex_unlock(&state->mutex);
+    if (!block) break;
+    if (request->cancel_cb && request->cancel_cb(request->cancel_user))
+      return H2_PAL_ERR_CLOSED;
+    (void)h2_pal_time_sleep_ms(h2_desktop_platform_time_api(), 1);
+  }
+  return H2_PAL_ERR_IO;
+}
+
+static void player_error_http_free(void* user,
+                                   h2_pal_http_response_t* response) {
+  (void)user;
+  (void)response;
+}
+
+static int player_error_telemetry_capture(void* user,
+                                          const gzc_telemetry_frame_t* frame) {
+  player_error_telemetry_state_t* state = user;
+  assert(frame->observation_count == 1);
+  assert(frame->observations[0].kind == GZC_TELEMETRY_OBSERVATION_AUDIOPLAYER);
+  const gzc_telemetry_audioplayer_t* p = &frame->observations[0].audioplayer;
+  const bool is_error = p->state.len == 5 && !memcmp(p->state.data, "error", 5);
+  const bool is_stopped =
+      p->state.len == 7 && !memcmp(p->state.data, "stopped", 7);
+  const bool is_buffering =
+      p->state.len == 9 && !memcmp(p->state.data, "buffering", 9);
+  pthread_mutex_lock(&state->mutex);
+  if (is_error) {
+    assert(p->has_error_code && p->error_code.len > 4 &&
+           !memcmp(p->error_code.data, "pal:", 4));
+    assert(p->has_error_message && p->error_message.len == 21 &&
+           !memcmp(p->error_message.data, "audio playback failed", 21));
+    ++state->error_frames;
+  } else {
+    if (p->has_error_code || p->has_error_message)
+      state->invalid_non_error = true;
+    if (is_stopped) ++state->stopped_frames;
+    if (is_buffering) ++state->buffering_frames;
+  }
+  pthread_mutex_unlock(&state->mutex);
+  return GZC_OK;
+}
+
+static void wait_player_error_frame(player_error_telemetry_state_t* state,
+                                    const unsigned* counter, unsigned target) {
+  for (unsigned i = 0; i < 3000; ++i) {
+    pthread_mutex_lock(&state->mutex);
+    const unsigned value = *counter;
+    const bool invalid = state->invalid_non_error;
+    pthread_mutex_unlock(&state->mutex);
+    assert(!invalid);
+    if (value >= target) return;
+    (void)h2_pal_time_sleep_ms(h2_desktop_platform_time_api(), 1);
+  }
+  assert(!"timed out waiting for audioplayer telemetry frame");
+}
+
+static void test_device_audioplayer_error_telemetry(void) {
+  test_env_t env;
+  h2_gizclaw_service_t* service = create_profile_service(&env);
+
+  /* Validate client-side audioplayer telemetry invariants against the server
+   * contract before sending. */
+  const char* non_error_states[] = {"stopped", "buffering", "playing", "ended"};
+  for (size_t i = 0; i < sizeof(non_error_states) / sizeof(non_error_states[0]);
+       ++i) {
+    const bool active = !strcmp(non_error_states[i], "buffering") ||
+                        !strcmp(non_error_states[i], "playing");
+    h2_gizclaw_telemetry_observation_t obs = {
+        .kind = H2_GIZCLAW_TELEMETRY_AUDIOPLAYER,
+        .value.audioplayer = {
+            .state = device_span(non_error_states[i]),
+            .repeat = device_span("off"),
+            .has_current_index = active,
+            .current_index = 0u,
+            .playlist_length = active ? 1u : 0u,
+        }};
+    h2_gizclaw_telemetry_frame_t frame = {
+        .sequence = 1u, .observations = &obs, .observation_count = 1u};
+    h2_gizclaw_req_t* req = NULL;
+    assert(h2_gizclaw_req_create_telemetry_send(service, 0, &frame, 1000,
+                                                &req) == H2_PAL_OK);
+    h2_gizclaw_req_release(req);
+
+    obs.value.audioplayer.has_error_code = true;
+    obs.value.audioplayer.error_code = device_span("pal:-1");
+    assert(h2_gizclaw_req_create_telemetry_send(
+               service, 0, &frame, 1000, &req) == H2_PAL_ERR_INVALID_ARG);
+    obs.value.audioplayer.error_code = (h2_gizclaw_str_t){0};
+    assert(h2_gizclaw_req_create_telemetry_send(
+               service, 0, &frame, 1000, &req) == H2_PAL_ERR_INVALID_ARG);
+
+    obs.value.audioplayer.has_error_code = false;
+    obs.value.audioplayer.has_error_message = true;
+    obs.value.audioplayer.error_message = device_span("audio playback failed");
+    assert(h2_gizclaw_req_create_telemetry_send(
+               service, 0, &frame, 1000, &req) == H2_PAL_ERR_INVALID_ARG);
+  }
+  {
+    h2_gizclaw_telemetry_observation_t obs = {
+        .kind = H2_GIZCLAW_TELEMETRY_AUDIOPLAYER,
+        .value.audioplayer = {
+            .state = device_span("error"),
+            .repeat = device_span("off"),
+            .has_error_code = true,
+            .error_code = device_span("pal:-1"),
+            .has_error_message = true,
+            .error_message = device_span("audio playback failed"),
+        }};
+    h2_gizclaw_telemetry_frame_t frame = {
+        .sequence = 2u, .observations = &obs, .observation_count = 1u};
+    h2_gizclaw_req_t* req = NULL;
+    assert(h2_gizclaw_req_create_telemetry_send(service, 0, &frame, 1000,
+                                                &req) == H2_PAL_OK);
+    h2_gizclaw_req_release(req);
+
+    obs.value.audioplayer.state = device_span("paused");
+    obs.value.audioplayer.has_error_code = false;
+    obs.value.audioplayer.has_error_message = false;
+    assert(h2_gizclaw_req_create_telemetry_send(
+               service, 0, &frame, 1000, &req) == H2_PAL_ERR_INVALID_ARG);
+
+    obs.value.audioplayer.state = device_span("stopped");
+    obs.value.audioplayer.repeat = device_span("mix");
+    assert(h2_gizclaw_req_create_telemetry_send(
+               service, 0, &frame, 1000, &req) == H2_PAL_ERR_INVALID_ARG);
+
+    obs.value.audioplayer.repeat = device_span("off");
+    obs.value.audioplayer.state = device_span("playing");
+    obs.value.audioplayer.has_current_index = false;
+    assert(h2_gizclaw_req_create_telemetry_send(
+               service, 0, &frame, 1000, &req) == H2_PAL_ERR_INVALID_ARG);
+
+    obs.value.audioplayer.has_current_index = true;
+    obs.value.audioplayer.playlist_length = 1u;
+    obs.value.audioplayer.has_duration_ms = true;
+    obs.value.audioplayer.duration_ms = 100u;
+    obs.value.audioplayer.position_ms = 101u;
+    assert(h2_gizclaw_req_create_telemetry_send(
+               service, 0, &frame, 1000, &req) == H2_PAL_ERR_INVALID_ARG);
+
+    obs.value.audioplayer.position_ms = (1ull << 53);
+    obs.value.audioplayer.duration_ms = (1ull << 53);
+    assert(h2_gizclaw_req_create_telemetry_send(
+               service, 0, &frame, 1000, &req) == H2_PAL_ERR_INVALID_ARG);
+  }
+
+  /* Verify device_worker transitions preserve error details only in "error"
+   * and clear them on local stop, audioplayer.stop RPC, and audioplayer.play
+   * RPC so telemetry and status replies never attach stale error details. */
+  player_error_telemetry_state_t state = {0};
+  assert(pthread_mutex_init(&state.mutex, NULL) == 0);
+  const h2_pal_http_vtable_t hv = {.request = player_error_http,
+                                   .response_free = player_error_http_free};
+  const h2_pal_http_api_t http = {.user = &state, .vtable = &hv};
+  const h2_pal_audio_vtable_t av = {.get_info = seek_audio_info,
+                                    .start_speaker = seek_speaker};
+  const h2_pal_audio_api_t audio = {.user = &state, .vtable = &av};
+  service->client_config.audio = &audio;
+  service->client_config.http = &http;
+  assert(h2_gizclaw_device_init_internal(service) == H2_PAL_OK);
+  h2_gizclaw_test_set_telemetry_send(player_error_telemetry_capture, &state);
+  assert(h2_gizclaw_service_start(service) == H2_PAL_OK);
+
+  const char* url = "https://example.test/fail.ogg";
+  unsigned expected_error = 1u;
+  unsigned expected_stopped = 1u;
+  unsigned expected_buffering = 0u;
+  assert(h2_gizclaw_player_play(service, device_span(url)) == H2_PAL_OK);
+  wait_player_error_frame(&state, &state.error_frames, expected_error);
+
+  h2_gizclaw_player_status_t local = {0};
+  assert(h2_gizclaw_player_get_status(service, &local) == H2_PAL_OK);
+  assert(!strcmp(local.state, "error") &&
+         !strncmp(local.error_code, "pal:", 4) &&
+         !strcmp(local.error_message, "audio playback failed"));
+  gizclaw_rpc_v1_AudioPlayerStatus status = device_player_status(service);
+  assert(!strcmp(status.state, "error") && status.has_error_code &&
+         status.has_error_message && !strncmp(status.error_code, "pal:", 4) &&
+         !strcmp(status.error_message, "audio playback failed"));
+
+  /* H106 closes playback with h2_gizclaw_player_stop() after seeing "error". */
+  pthread_mutex_lock(&state.mutex);
+  expected_stopped = state.stopped_frames + 1u;
+  pthread_mutex_unlock(&state.mutex);
+  assert(h2_gizclaw_player_stop(service) == H2_PAL_OK);
+  assert(h2_gizclaw_player_get_status(service, &local) == H2_PAL_OK);
+  assert(!strcmp(local.state, "stopped") && local.error_code[0] == '\0' &&
+         local.error_message[0] == '\0');
+  status = device_player_status(service);
+  assert(!strcmp(status.state, "stopped") && !status.has_error_code &&
+         !status.has_error_message && status.error_code[0] == '\0' &&
+         status.error_message[0] == '\0');
+  wait_player_error_frame(&state, &state.stopped_frames, expected_stopped);
+
+  /* audioplayer.stop RPC after "error" clears error details in reply and
+   * telemetry. */
+  pthread_mutex_lock(&state.mutex);
+  expected_error = state.error_frames + 1u;
+  pthread_mutex_unlock(&state.mutex);
+  assert(h2_gizclaw_player_play(service, device_span(url)) == H2_PAL_OK);
+  wait_player_error_frame(&state, &state.error_frames, expected_error);
+  pthread_mutex_lock(&state.mutex);
+  expected_stopped = state.stopped_frames + 1u;
+  pthread_mutex_unlock(&state.mutex);
+  h2_gizclaw_rpc_provider_response_t response;
+  gizclaw_rpc_v1_ClientDeviceAudioPlayerStopRequest stop = {0};
+  assert(device_call(service, H2_GIZCLAW_TOOL_AUDIOPLAYER_STOP,
+                     gizclaw_rpc_v1_ClientDeviceAudioPlayerStopRequest_fields,
+                     &stop, &response) == 0);
+  gizclaw_rpc_v1_ClientDeviceAudioPlayerGetResponse reply = {0};
+  pb_istream_t input =
+      pb_istream_from_buffer(response.payload.data, response.payload.len);
+  assert(pb_decode(&input,
+                   gizclaw_rpc_v1_ClientDeviceAudioPlayerGetResponse_fields,
+                   &reply));
+  assert(reply.has_value && !strcmp(reply.value.state, "stopped") &&
+         !reply.value.has_error_code && !reply.value.has_error_message &&
+         reply.value.error_code[0] == '\0' &&
+         reply.value.error_message[0] == '\0');
+  wait_player_error_frame(&state, &state.stopped_frames, expected_stopped);
+
+  /* audioplayer.play RPC directly from "error" transitions to "buffering"
+   * without stale error details, and canceling it on RPC failure clears back
+   * to "stopped" without error details. */
+  pthread_mutex_lock(&state.mutex);
+  expected_error = state.error_frames + 1u;
+  pthread_mutex_unlock(&state.mutex);
+  assert(h2_gizclaw_player_play(service, device_span(url)) == H2_PAL_OK);
+  wait_player_error_frame(&state, &state.error_frames, expected_error);
+  pthread_mutex_lock(&state.mutex);
+  state.block_http = true;
+  expected_buffering = state.buffering_frames + 1u;
+  expected_error = state.error_frames + 1u;
+  pthread_mutex_unlock(&state.mutex);
+  gizclaw_rpc_v1_ClientDeviceAudioPlayerPlayRequest play = {0};
+  assert(device_call(service, H2_GIZCLAW_TOOL_AUDIOPLAYER_PLAY,
+                     gizclaw_rpc_v1_ClientDeviceAudioPlayerPlayRequest_fields,
+                     &play, &response) == 0);
+  reply = (gizclaw_rpc_v1_ClientDeviceAudioPlayerGetResponse){0};
+  input = pb_istream_from_buffer(response.payload.data, response.payload.len);
+  assert(pb_decode(&input,
+                   gizclaw_rpc_v1_ClientDeviceAudioPlayerGetResponse_fields,
+                   &reply));
+  assert(reply.has_value && !strcmp(reply.value.state, "buffering") &&
+         !reply.value.has_error_code && !reply.value.has_error_message &&
+         reply.value.error_code[0] == '\0' &&
+         reply.value.error_message[0] == '\0');
+  assert(response.on_complete);
+  response.on_complete(response.complete_user, H2_PAL_OK);
+  wait_player_error_frame(&state, &state.buffering_frames, expected_buffering);
+  pthread_mutex_lock(&state.mutex);
+  state.block_http = false;
+  pthread_mutex_unlock(&state.mutex);
+  wait_player_error_frame(&state, &state.error_frames, expected_error);
+  pthread_mutex_lock(&state.mutex);
+  expected_stopped = state.stopped_frames + 1u;
+  pthread_mutex_unlock(&state.mutex);
+  assert(device_call(service, H2_GIZCLAW_TOOL_AUDIOPLAYER_PLAY,
+                     gizclaw_rpc_v1_ClientDeviceAudioPlayerPlayRequest_fields,
+                     &play, &response) == 0);
+  assert(response.on_complete);
+  response.on_complete(response.complete_user, H2_PAL_ERR_CLOSED);
+  status = device_player_status(service);
+  assert(!strcmp(status.state, "stopped") && !status.has_error_code &&
+         !status.has_error_message && status.error_code[0] == '\0' &&
+         status.error_message[0] == '\0');
+  wait_player_error_frame(&state, &state.stopped_frames, expected_stopped);
+
+  pthread_mutex_lock(&state.mutex);
+  assert(!state.invalid_non_error);
+  pthread_mutex_unlock(&state.mutex);
+  assert(h2_gizclaw_service_stop(service) == H2_PAL_OK);
+  assert(h2_gizclaw_service_deinit(service) == H2_PAL_OK);
+  pthread_mutex_destroy(&state.mutex);
+  h2_gizclaw_test_set_telemetry_send(NULL, NULL);
+}
+
 static void test_device_ota_telemetry_copy(void) {
   test_env_t env;
   h2_gizclaw_service_t* service = create_profile_service(&env);
@@ -17535,6 +17829,7 @@ int main(int argc, char** argv) {
   test_device_provider_methods_validation();
   test_audio_free_social_methods_owner_initializes();
   test_device_identifiers_imeis();
+  test_device_audioplayer_error_telemetry();
   test_device_ota_telemetry_copy();
   test_ota_status_before_stage_failure();
   test_ota_status_successful_stage();
