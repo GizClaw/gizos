@@ -184,22 +184,27 @@ h2_pal_result_t h2_loader_pal_current_image_identity(
   if ((info.flags & H2_PAL_IMAGE_FLAG_SIZE_KNOWN) == 0u)
     return H2_PAL_ERR_UNSUPPORTED;
   if (info.image_size == 0u) return H2_PAL_ERR_FORMAT;
-  uint8_t* buffer = h2_pal_mem_alloc(state->config.allocator, 4096u);
-  if (buffer == NULL) return H2_PAL_ERR_NO_MEMORY;
-  uint8_t hash[32];
-  rc = state->digest.start(state->digest.user);
-  for (uint64_t offset = 0u; rc == H2_PAL_OK && offset < info.image_size;) {
-    const uint64_t remaining = info.image_size - offset;
-    const size_t take = remaining > 4096u ? 4096u : (size_t)remaining;
-    rc = h2_pal_image_read(state->config.image, running.id,
-                           state->config.identity_view, offset, buffer, take);
-    if (rc == H2_PAL_OK)
-      rc = state->digest.update(state->digest.user, buffer, take);
-    offset += (uint64_t)take;
+  uint8_t hash[H2_PAL_IMAGE_SHA256_SIZE];
+  rc = h2_pal_image_sha256(state->config.image, running.id,
+                           state->config.identity_view, 0u, info.image_size,
+                           hash);
+  if (rc == H2_PAL_ERR_UNSUPPORTED) {
+    uint8_t* buffer = h2_pal_mem_alloc(state->config.allocator, 4096u);
+    if (buffer == NULL) return H2_PAL_ERR_NO_MEMORY;
+    rc = state->digest.start(state->digest.user);
+    for (uint64_t offset = 0u; rc == H2_PAL_OK && offset < info.image_size;) {
+      const uint64_t remaining = info.image_size - offset;
+      const size_t take = remaining > 4096u ? 4096u : (size_t)remaining;
+      rc = h2_pal_image_read(state->config.image, running.id,
+                             state->config.identity_view, offset, buffer, take);
+      if (rc == H2_PAL_OK)
+        rc = state->digest.update(state->digest.user, buffer, take);
+      offset += (uint64_t)take;
+    }
+    if (rc == H2_PAL_OK) rc = state->digest.finish(state->digest.user, hash);
+    if (rc != H2_PAL_OK) state->digest.abort(state->digest.user);
+    h2_pal_mem_free(state->config.allocator, buffer);
   }
-  if (rc == H2_PAL_OK) rc = state->digest.finish(state->digest.user, hash);
-  if (rc != H2_PAL_OK) state->digest.abort(state->digest.user);
-  h2_pal_mem_free(state->config.allocator, buffer);
   if (rc != H2_PAL_OK) return rc;
   out_identity->format = 1u;
   out_identity->role = role;

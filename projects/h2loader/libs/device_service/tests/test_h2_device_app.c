@@ -9,7 +9,8 @@
  * Only external PAL capabilities and the BLE service boundary are fixtures. */
 static unsigned creates, destroys, task_starts, ble_opens, shutdowns;
 static unsigned open_failures, delay_count, pauses, allocations, confirmations;
-static unsigned commits, lock_depth, digest_yields, native_reads, stored_reads;
+static unsigned commits, lock_depth, digest_yields, native_reads, stored_reads,
+    native_sha256_calls, stored_sha256_calls;
 static uint32_t delays[8];
 static uint64_t clock_ms;
 static int sleep_failure, task_failure, join_failure;
@@ -125,6 +126,21 @@ static int image_read(void* user, uint32_t id, h2_pal_image_view_t view,
   else
     ++stored_reads;
   memcpy(out, image_bytes + offset, len);
+  return 0;
+}
+static int image_sha256(void* user, uint32_t id, h2_pal_image_view_t view,
+                        uint64_t offset, uint64_t len,
+                        uint8_t out_digest[H2_PAL_IMAGE_SHA256_SIZE]) {
+  (void)user;
+  assert(id == 2u && offset + len <= sizeof(image_bytes));
+  if (view == H2_PAL_IMAGE_VIEW_NATIVE)
+    ++native_sha256_calls;
+  else
+    ++stored_sha256_calls;
+  h2_loader_sha256_t sha;
+  h2_loader_sha256_init(&sha);
+  h2_loader_sha256_update(&sha, image_bytes + offset, (size_t)len);
+  h2_loader_sha256_finish(&sha, out_digest);
   return 0;
 }
 static int ns_close(h2_pal_pref_namespace_t* ns) {
@@ -433,6 +449,35 @@ int main(void) {
                                         &explicit_config) == H2_PAL_OK);
   assert(explicit_allocator.client_config.allocator == &mem);
   h2_loader_deinit(&explicit_allocator.serial_client.loader);
+
+  /* Boot policy forwards provider-native SHA-256 without chunk reads or yields,
+   * and enforces stored-shadow visibility on STORED view hashes. */
+  const h2_pal_image_vtable_t fast_image_vt = {
+      .get_info = image_info,
+      .read = image_read,
+      .sha256 = image_sha256,
+  };
+  const h2_pal_image_api_t fast_image = {.vtable = &fast_image_vt};
+  h2_runtime_config_t fast_config = stream_config;
+  fast_config.image = &fast_image;
+  h2_device_app_commands_t fast_state = {0};
+  h2_device_app_commands_config_t fast_commands = commands;
+  fast_commands.boot_policy_flags = H2_DEVICE_BOOT_STORED_SHADOW;
+  const unsigned reads_before = native_reads;
+  const unsigned yields_before = digest_yields;
+  assert(h2_device_app_commands_prepare(&fast_state, &fast_config,
+                                        &fast_commands) == H2_PAL_OK);
+  assert(native_sha256_calls == 1u && native_reads == reads_before &&
+         digest_yields == yields_before);
+  assert(strcmp(fast_state.client_config.active_identity.image_sha256,
+                state.client_config.active_identity.image_sha256) == 0);
+  uint8_t shadow_digest[H2_PAL_IMAGE_SHA256_SIZE];
+  assert(h2_pal_image_sha256(&fast_state.boot.image, 2u,
+                             H2_PAL_IMAGE_VIEW_STORED, 0u, 12u,
+                             shadow_digest) == H2_PAL_ERR_NOT_FOUND);
+  assert(stored_sha256_calls == 0u);
+  h2_loader_deinit(&fast_state.serial_client.loader);
+  assert(h2_pal_mutex_destroy(&sync, fast_state.operation_mutex) == H2_PAL_OK);
   h2_loader_image_identity_t identity_result;
   memset(&identity_result, 0xa5, sizeof(identity_result));
   assert(h2_device_app_current_identity(

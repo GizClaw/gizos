@@ -1,6 +1,7 @@
 #include "h2_esp_platform_image.h"
 #include "h2_esp_platform_core.h"
 #include "h2_esp_platform_safe_call.h"
+#include "h2_sha256.h"
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_image_format.h"
@@ -8,6 +9,7 @@
 #include "esp_sleep.h"
 #include "esp_system.h"
 #include "freertos/semphr.h"
+#include "psa/crypto.h"
 
 #include <assert.h>
 #include <stdlib.h>
@@ -35,7 +37,11 @@ static size_t s_written;
 static uint32_t s_finish_native_length = 32000u;
 static unsigned s_begins, s_aborts, s_ends, s_selects, s_confirms, s_safe_calls;
 static int s_fail_big_alloc, s_end_fails, s_state_error, s_safe_fails,
-    s_abort_fails;
+    s_abort_fails, s_read_fails;
+static h2_sha256_t s_psa_sha;
+static int s_psa_active, s_psa_init_fail, s_psa_setup_fail, s_psa_update_fail,
+    s_psa_finish_fail, s_psa_short_len;
+static unsigned s_psa_updates, s_psa_aborts;
 
 static size_t index_of(const esp_partition_t* p) {
   assert(p == &s_partitions[0] || p == &s_partitions[1]);
@@ -53,8 +59,48 @@ esp_err_t esp_partition_read(const esp_partition_t* p, size_t offset,
                              void* data, size_t len) {
   assert(offset <= p->size && len <= p->size - offset);
   assert(len <= (s_fail_big_alloc ? 4096u : 16384u));
+  if (s_read_fails) return ESP_FAIL;
   memcpy(data, s_bytes[index_of(p)] + offset, len);
   return ESP_OK;
+}
+psa_status_t psa_crypto_init(void) {
+  return s_psa_init_fail ? PSA_ERROR_GENERIC_ERROR : PSA_SUCCESS;
+}
+psa_status_t psa_hash_setup(psa_hash_operation_t* operation,
+                            psa_algorithm_t alg) {
+  assert(operation != NULL && alg == PSA_ALG_SHA_256 && !s_psa_active);
+  if (s_psa_setup_fail) return PSA_ERROR_GENERIC_ERROR;
+  h2_sha256_init(&s_psa_sha);
+  s_psa_active = 1;
+  operation->slot = 1;
+  return PSA_SUCCESS;
+}
+psa_status_t psa_hash_update(psa_hash_operation_t* operation,
+                             const uint8_t* input, size_t input_length) {
+  assert(operation != NULL && operation->slot == 1 && s_psa_active);
+  assert(input != NULL && input_length <= (s_fail_big_alloc ? 4096u : 16384u));
+  ++s_psa_updates;
+  if (s_psa_update_fail) return PSA_ERROR_GENERIC_ERROR;
+  h2_sha256_update(&s_psa_sha, input, input_length);
+  return PSA_SUCCESS;
+}
+psa_status_t psa_hash_finish(psa_hash_operation_t* operation, uint8_t* hash,
+                             size_t hash_size, size_t* hash_length) {
+  assert(operation != NULL && operation->slot == 1 && s_psa_active);
+  assert(hash != NULL && hash_size == 32u && hash_length != NULL);
+  if (s_psa_finish_fail) return PSA_ERROR_GENERIC_ERROR;
+  h2_sha256_finish(&s_psa_sha, hash);
+  *hash_length = s_psa_short_len ? 16u : 32u;
+  s_psa_active = 0;
+  operation->slot = 0;
+  return PSA_SUCCESS;
+}
+psa_status_t psa_hash_abort(psa_hash_operation_t* operation) {
+  assert(operation != NULL);
+  ++s_psa_aborts;
+  s_psa_active = 0;
+  operation->slot = 0;
+  return PSA_SUCCESS;
 }
 esp_err_t esp_image_get_metadata(const esp_partition_pos_t* pos,
                                  esp_image_metadata_t* metadata) {
@@ -258,6 +304,104 @@ static void test_images(void) {
   assert(s_safe_calls > 20u);
 }
 
+static void expected_sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
+  h2_sha256_t sha;
+  h2_sha256_init(&sha);
+  h2_sha256_update(&sha, data, len);
+  h2_sha256_finish(&sha, out);
+}
+
+static void test_image_sha256(void) {
+  const h2_pal_image_api_t* image = h2_esp_platform_image_api();
+  uint8_t digest[H2_PAL_IMAGE_SHA256_SIZE];
+  uint8_t want[H2_PAL_IMAGE_SHA256_SIZE];
+  const uint8_t zero[H2_PAL_IMAGE_SHA256_SIZE] = {0};
+
+  for (size_t i = 0u; i < 40000u; ++i)
+    s_bytes[1][i] = (uint8_t)((i * 37u + 11u) & 0xffu);
+  expected_sha256(s_bytes[1], 40000u, want);
+
+  /* Multi-chunk 16 KiB hardware hash runs inside one safe-call. */
+  s_fail_big_alloc = 0;
+  s_psa_updates = 0u;
+  unsigned before = s_safe_calls;
+  assert(h2_pal_image_sha256(image, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 40000u,
+                             digest) == H2_PAL_OK);
+  assert(s_safe_calls == before + 1u && s_psa_updates == 3u && !s_psa_active);
+  assert(memcmp(digest, want, sizeof(want)) == 0);
+
+  /* 4 KiB fallback buffer still completes inside one safe-call. */
+  s_fail_big_alloc = 1;
+  s_psa_updates = 0u;
+  before = s_safe_calls;
+  assert(h2_pal_image_sha256(image, 2u, H2_PAL_IMAGE_VIEW_STORED, 0u, 40000u,
+                             digest) == H2_PAL_OK);
+  assert(s_safe_calls == before + 1u && s_psa_updates == 10u && !s_psa_active);
+  assert(memcmp(digest, want, sizeof(want)) == 0);
+  s_fail_big_alloc = 0;
+
+  /* Non-zero offset and zero-length ranges. */
+  expected_sha256(s_bytes[1] + 123u, 5000u, want);
+  assert(h2_pal_image_sha256(image, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 123u, 5000u,
+                             digest) == H2_PAL_OK);
+  assert(memcmp(digest, want, sizeof(want)) == 0);
+  expected_sha256(s_bytes[1], 0u, want);
+  assert(h2_pal_image_sha256(image, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 65536u, 0u,
+                             digest) == H2_PAL_OK);
+  assert(memcmp(digest, want, sizeof(want)) == 0);
+
+  /* Validation and failure paths abort PSA state and zero digest. */
+  assert(h2_pal_image_sha256(image, 0u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 16u,
+                             digest) == H2_PAL_ERR_NOT_FOUND);
+  assert(memcmp(digest, zero, sizeof(zero)) == 0);
+  assert(h2_pal_image_sha256(image, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 65536u, 1u,
+                             digest) == H2_PAL_ERR_INVALID_ARG);
+  assert(h2_pal_image_sha256(image, 2u, H2_PAL_IMAGE_VIEW_NATIVE, UINT64_MAX,
+                             1u, digest) == H2_PAL_ERR_INVALID_ARG);
+  s_read_fails = 1;
+  unsigned aborts_before = s_psa_aborts;
+  assert(h2_pal_image_sha256(image, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 64u,
+                             digest) == H2_PAL_ERR_IO);
+  assert(s_psa_aborts == aborts_before + 1u && !s_psa_active &&
+         memcmp(digest, zero, sizeof(zero)) == 0);
+  s_read_fails = 0;
+
+  s_psa_init_fail = 1;
+  assert(h2_pal_image_sha256(image, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 64u,
+                             digest) == H2_PAL_ERR_IO);
+  s_psa_init_fail = 0;
+
+  s_psa_setup_fail = 1;
+  assert(h2_pal_image_sha256(image, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 64u,
+                             digest) == H2_PAL_ERR_IO);
+  s_psa_setup_fail = 0;
+
+  s_psa_update_fail = 1;
+  aborts_before = s_psa_aborts;
+  assert(h2_pal_image_sha256(image, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 64u,
+                             digest) == H2_PAL_ERR_IO);
+  assert(s_psa_aborts == aborts_before + 1u && !s_psa_active);
+  s_psa_update_fail = 0;
+
+  s_psa_finish_fail = 1;
+  aborts_before = s_psa_aborts;
+  assert(h2_pal_image_sha256(image, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 64u,
+                             digest) == H2_PAL_ERR_IO);
+  assert(s_psa_aborts == aborts_before + 1u && !s_psa_active);
+  s_psa_finish_fail = 0;
+
+  s_psa_short_len = 1;
+  assert(h2_pal_image_sha256(image, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 64u,
+                             digest) == H2_PAL_ERR_IO);
+  assert(memcmp(digest, zero, sizeof(zero)) == 0);
+  s_psa_short_len = 0;
+
+  s_safe_fails = 1;
+  assert(h2_pal_image_sha256(image, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 64u,
+                             digest) == H2_PAL_ERR_TASK);
+  s_safe_fails = 0;
+}
+
 static void test_power(void) {
   const h2_pal_power_api_t* power = h2_esp_platform_power_api();
   h2_pal_power_capabilities_t capabilities;
@@ -319,6 +463,7 @@ static void test_power(void) {
 
 int main(void) {
   test_images();
+  test_image_sha256();
   test_power();
   return 0;
 }

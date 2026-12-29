@@ -23,6 +23,19 @@ static h2_pal_result_t unsupported_image_read(void* user, uint32_t partition_id,
   return H2_PAL_ERR_UNSUPPORTED;
 }
 
+static h2_pal_result_t unsupported_image_sha256(
+    void* user, uint32_t partition_id, h2_pal_image_view_t view,
+    uint64_t offset, uint64_t len,
+    uint8_t out_digest[H2_PAL_IMAGE_SHA256_SIZE]) {
+  (void)user;
+  (void)partition_id;
+  (void)view;
+  (void)offset;
+  (void)len;
+  (void)out_digest;
+  return H2_PAL_ERR_UNSUPPORTED;
+}
+
 static h2_pal_result_t unsupported_image_begin(
     void* user, const h2_pal_image_write_request_t* request) {
   (void)user;
@@ -46,6 +59,7 @@ static h2_pal_result_t unsupported_image_end(void* user) {
 static const h2_pal_image_vtable_t unsupported_image_vtable = {
     .get_info = unsupported_image_get_info,
     .read = unsupported_image_read,
+    .sha256 = unsupported_image_sha256,
     .begin = unsupported_image_begin,
     .write = unsupported_image_write,
     .finish = unsupported_image_end,

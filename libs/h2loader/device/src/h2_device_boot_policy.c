@@ -160,6 +160,16 @@ static int image_read(void* user, uint32_t id, h2_pal_image_view_t view,
   return h2_pal_image_read(self->config.image, id, view, offset, data, len);
 }
 
+static int image_sha256(void* user, uint32_t id, h2_pal_image_view_t view,
+                        uint64_t offset, uint64_t len,
+                        uint8_t out_digest[H2_PAL_IMAGE_SHA256_SIZE]) {
+  h2_device_boot_policy_t* self = user;
+  if (view == H2_PAL_IMAGE_VIEW_STORED && !shadow_allowed(self, id))
+    return H2_PAL_ERR_NOT_FOUND;
+  return h2_pal_image_sha256(self->config.image, id, view, offset, len,
+                             out_digest);
+}
+
 static int image_begin(void* user,
                        const h2_pal_image_write_request_t* request) {
   h2_device_boot_policy_t* self = user;
@@ -427,6 +437,7 @@ int h2_device_boot_policy_init(h2_device_boot_policy_t* self,
   static const h2_pal_image_vtable_t image_vtable = {
       .get_info = image_info,
       .read = image_read,
+      .sha256 = image_sha256,
       .begin = image_begin,
       .write = image_write,
       .finish = image_finish,

@@ -18,9 +18,12 @@ typedef struct fixture {
   unsigned selections;
   unsigned confirmations;
   unsigned allocations;
+  unsigned reads;
+  unsigned sha256_calls;
   int prepared;
   h2_pal_result_t abort_result;
   h2_pal_result_t sleep_result;
+  h2_pal_result_t sha256_result;
 } fixture_t;
 
 static h2_pal_result_t get_info(void* user, uint32_t partition_id,
@@ -42,10 +45,30 @@ static h2_pal_result_t read_image(void* user, uint32_t partition_id,
   fixture_t* fixture = user;
   assert(partition_id == 1u || partition_id == 2u);
   assert(view == H2_PAL_IMAGE_VIEW_STORED);
+  ++fixture->reads;
   if (offset > sizeof(fixture->bytes) ||
       len > sizeof(fixture->bytes) - (size_t)offset)
     return H2_PAL_ERR_INVALID_ARG;
   memcpy(data, fixture->bytes + (size_t)offset, len);
+  return H2_PAL_OK;
+}
+
+static h2_pal_result_t sha256_image(
+    void* user, uint32_t partition_id, h2_pal_image_view_t view,
+    uint64_t offset, uint64_t len,
+    uint8_t out_digest[H2_PAL_IMAGE_SHA256_SIZE]) {
+  fixture_t* fixture = user;
+  assert(partition_id == 1u || partition_id == 2u);
+  assert(view == H2_PAL_IMAGE_VIEW_STORED);
+  ++fixture->sha256_calls;
+  if (fixture->sha256_result != H2_PAL_OK) return fixture->sha256_result;
+  if (offset > sizeof(fixture->bytes) ||
+      len > sizeof(fixture->bytes) - (size_t)offset)
+    return H2_PAL_ERR_INVALID_ARG;
+  h2_loader_sha256_t sha;
+  h2_loader_sha256_init(&sha);
+  h2_loader_sha256_update(&sha, fixture->bytes + (size_t)offset, (size_t)len);
+  h2_loader_sha256_finish(&sha, out_digest);
   return H2_PAL_OK;
 }
 
@@ -196,6 +219,53 @@ static void check_adapters(void) {
                                               &identity) == H2_PAL_ERR_IO);
   assert(fixture.allocations == 0u && state.sha_state.active == 0);
   fixture.sleep_result = H2_PAL_OK;
+
+  /* Provider-native SHA-256 bypasses chunk reads and digest yield sleeps. */
+  static const h2_pal_image_vtable_t fast_image_vtable = {
+      .get_info = get_info,
+      .read = read_image,
+      .sha256 = sha256_image,
+      .begin = begin_image,
+      .write = write_image,
+      .finish = finish_image,
+      .abort = abort_image,
+  };
+  const h2_pal_image_api_t fast_image = {.user = &fixture,
+                                         .vtable = &fast_image_vtable};
+  h2_loader_pal_config_t fast_config = config;
+  fast_config.image = &fast_image;
+  h2_loader_pal_t fast_state;
+  assert(h2_loader_pal_init(&fast_state, &fast_config) == H2_PAL_OK);
+  const unsigned reads_before = fixture.reads;
+  const unsigned sleeps_before = fixture.sleeps;
+  assert(h2_loader_pal_current_image_identity(
+             &fast_state, H2_LOADER_IMAGE_ROLE_APP, "board", "app", "v1",
+             &identity) == H2_PAL_OK);
+  assert(fixture.sha256_calls == 1u && fixture.reads == reads_before &&
+         fixture.sleeps == sleeps_before && fixture.allocations == 0u);
+  assert(identity.image_size == 3u);
+  assert(
+      strcmp(
+          identity.image_sha256,
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") ==
+      0);
+
+  /* Explicit UNSUPPORTED falls back to read + portable SHA-256. */
+  fixture.sha256_result = H2_PAL_ERR_UNSUPPORTED;
+  assert(h2_loader_pal_current_image_identity(
+             &fast_state, H2_LOADER_IMAGE_ROLE_APP, "board", "app", "v1",
+             &identity) == H2_PAL_OK);
+  assert(fixture.sha256_calls == 2u && fixture.reads == reads_before + 1u &&
+         fixture.sleeps == sleeps_before + 1u);
+
+  /* Operational provider error propagates without falling back to reads. */
+  fixture.sha256_result = H2_PAL_ERR_IO;
+  assert(h2_loader_pal_current_image_identity(
+             &fast_state, H2_LOADER_IMAGE_ROLE_APP, "board", "app", "v1",
+             &identity) == H2_PAL_ERR_IO);
+  assert(fixture.sha256_calls == 3u && fixture.reads == reads_before + 1u &&
+         identity.image_sha256[0] == '\0' && identity.image_size == 0u);
+  fixture.sha256_result = H2_PAL_OK;
 
   const h2_loader_image_writer_api_t* writer = &state.image_writer;
   identity = (h2_loader_image_identity_t){.role = H2_LOADER_IMAGE_ROLE_H2LOADER,

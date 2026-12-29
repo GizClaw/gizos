@@ -216,6 +216,18 @@ static void test_image_and_boot_contracts(void) {
   assert(h2_pal_image_begin(image, &write) == H2_PAL_ERR_INVALID_ARG);
   assert(h2_pal_image_read(image, 1u, H2_PAL_IMAGE_VIEW_STORED, UINT64_MAX,
                            &write, 1u) == H2_PAL_ERR_INVALID_ARG);
+  uint8_t digest[H2_PAL_IMAGE_SHA256_SIZE];
+  const uint8_t empty_digest[H2_PAL_IMAGE_SHA256_SIZE] = {0};
+  memset(digest, 0x5a, sizeof(digest));
+  assert(h2_pal_image_sha256(image, 1u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 16u,
+                             digest) == H2_PAL_ERR_UNSUPPORTED);
+  assert(memcmp(digest, empty_digest, sizeof(digest)) == 0);
+  assert(h2_pal_image_sha256(image, 1u, H2_PAL_IMAGE_VIEW_STORED, UINT64_MAX,
+                             1u, digest) == H2_PAL_ERR_INVALID_ARG);
+  assert(h2_pal_image_sha256(image, 1u, (h2_pal_image_view_t)2, 0u, 1u,
+                             digest) == H2_PAL_ERR_INVALID_ARG);
+  assert(h2_pal_image_sha256(image, 1u, H2_PAL_IMAGE_VIEW_STORED, 0u, 1u,
+                             NULL) == H2_PAL_ERR_INVALID_ARG);
   assert(h2_pal_image_write(image, NULL, 1u) == H2_PAL_ERR_INVALID_ARG);
   assert(h2_pal_image_finish(image) == H2_PAL_ERR_UNSUPPORTED);
   assert(h2_pal_image_abort(image) == H2_PAL_ERR_UNSUPPORTED);

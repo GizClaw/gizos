@@ -7,6 +7,7 @@
 #include "esp_ota_ops.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "psa/crypto.h"
 
 #include <string.h>
 
@@ -27,6 +28,7 @@ typedef struct image_writer {
 typedef enum image_op {
   IMAGE_INFO,
   IMAGE_READ,
+  IMAGE_SHA256,
   IMAGE_BEGIN,
   IMAGE_WRITE,
   IMAGE_FINISH,
@@ -41,8 +43,10 @@ typedef struct image_call {
   esp_partition_pos_t position;
   esp_image_metadata_t metadata;
   uint64_t offset;
+  uint64_t hash_len;
   uint8_t* data;
   size_t len;
+  uint8_t digest[H2_PAL_IMAGE_SHA256_SIZE];
   h2_pal_result_t result;
 } image_call_t;
 
@@ -77,7 +81,7 @@ static void IRAM_ATTR image_safe_callback(void* context) {
   const esp_partition_t* partition = NULL;
   call->result = H2_PAL_OK;
   if (call->op == IMAGE_INFO || call->op == IMAGE_READ ||
-      call->op == IMAGE_BEGIN) {
+      call->op == IMAGE_SHA256 || call->op == IMAGE_BEGIN) {
     partition = image_partition(call->request.partition_id);
     if (partition == NULL) {
       call->result = H2_PAL_ERR_NOT_FOUND;
@@ -125,6 +129,44 @@ static void IRAM_ATTR image_safe_callback(void* context) {
         call->result = H2_PAL_ERR_IO;
       }
       break;
+    case IMAGE_SHA256: {
+      if (call->offset > partition->size ||
+          call->hash_len > partition->size - call->offset) {
+        call->result = H2_PAL_ERR_INVALID_ARG;
+        break;
+      }
+      if (call->hash_len != 0u && (call->data == NULL || call->len == 0u)) {
+        call->result = H2_PAL_ERR_INVALID_ARG;
+        break;
+      }
+      psa_hash_operation_t hash = PSA_HASH_OPERATION_INIT;
+      size_t digest_len = 0u;
+      psa_status_t status = psa_crypto_init();
+      if (status == PSA_SUCCESS)
+        status = psa_hash_setup(&hash, PSA_ALG_SHA_256);
+      uint64_t remaining = call->hash_len;
+      size_t cursor = (size_t)call->offset;
+      while (status == PSA_SUCCESS && remaining != 0u) {
+        const size_t chunk =
+            remaining < (uint64_t)call->len ? (size_t)remaining : call->len;
+        if (esp_partition_read(partition, cursor, call->data, chunk) !=
+            ESP_OK) {
+          call->result = H2_PAL_ERR_IO;
+          break;
+        }
+        status = psa_hash_update(&hash, call->data, chunk);
+        cursor += chunk;
+        remaining -= (uint64_t)chunk;
+      }
+      if (call->result == H2_PAL_OK && status == PSA_SUCCESS)
+        status = psa_hash_finish(&hash, call->digest, sizeof(call->digest),
+                                 &digest_len);
+      (void)psa_hash_abort(&hash);
+      if (call->result == H2_PAL_OK &&
+          (status != PSA_SUCCESS || digest_len != sizeof(call->digest)))
+        call->result = H2_PAL_ERR_IO;
+      break;
+    }
     case IMAGE_BEGIN: {
       const esp_partition_t* running = esp_ota_get_running_partition();
       if (s_writer.active) {
@@ -279,6 +321,30 @@ static h2_pal_result_t read_image(void* user, uint32_t id,
   return rc;
 }
 
+static h2_pal_result_t sha256_image(
+    void* user, uint32_t id, h2_pal_image_view_t view, uint64_t offset,
+    uint64_t len, uint8_t out_digest[H2_PAL_IMAGE_SHA256_SIZE]) {
+  (void)user;
+  if (out_digest == NULL) return H2_PAL_ERR_INVALID_ARG;
+  memset(out_digest, 0, H2_PAL_IMAGE_SHA256_SIZE);
+  if (len > UINT64_MAX - offset ||
+      (view != H2_PAL_IMAGE_VIEW_STORED && view != H2_PAL_IMAGE_VIEW_NATIVE))
+    return H2_PAL_ERR_INVALID_ARG;
+  const size_t scratch_req =
+      len < (uint64_t)IMAGE_CHUNK_SIZE ? (size_t)len : IMAGE_CHUNK_SIZE;
+  image_call_t* call = image_call_alloc(IMAGE_SHA256, scratch_req);
+  if (call == NULL) return H2_PAL_ERR_NO_MEMORY;
+  call->request.partition_id = id;
+  call->view = view;
+  call->offset = offset;
+  call->hash_len = len;
+  h2_pal_result_t rc = image_submit(call);
+  if (rc == H2_PAL_OK)
+    memcpy(out_digest, call->digest, H2_PAL_IMAGE_SHA256_SIZE);
+  image_call_free(call);
+  return rc;
+}
+
 static h2_pal_result_t begin_image(
     void* user, const h2_pal_image_write_request_t* request) {
   (void)user;
@@ -330,6 +396,7 @@ static h2_pal_result_t abort_image(void* user) {
 static const h2_pal_image_vtable_t s_vtable = {
     .get_info = get_info,
     .read = read_image,
+    .sha256 = sha256_image,
     .begin = begin_image,
     .write = write_image,
     .finish = finish_image,

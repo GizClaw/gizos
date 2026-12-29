@@ -13,10 +13,13 @@ static void use_firmware_info() {
   (void)h2_pal_mem_get_stats(nullptr, H2_PAL_MEM_REGION_INTERNAL, &stats);
   h2_pal_image_info_t image{};
   h2_pal_image_write_request_t write{1u, 1u, 1u};
+  uint8_t digest[H2_PAL_IMAGE_SHA256_SIZE]{};
   h2_pal_power_boot_request_t boot{1u, H2_PAL_POWER_BOOT_POLICY_TRIAL};
   h2_pal_power_native_evidence_t evidence{};
   h2_pal_power_image_confirmation_t confirmation{};
   (void)h2_pal_image_get_info(nullptr, 1u, H2_PAL_IMAGE_VIEW_STORED, &image);
+  (void)h2_pal_image_sha256(nullptr, 1u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 1u,
+                            digest);
   (void)h2_pal_image_begin(nullptr, &write);
   (void)h2_pal_power_prepare_next_boot_partition(nullptr, &boot, &evidence);
   (void)h2_pal_power_confirm_running_image(nullptr, &evidence, &confirmation);

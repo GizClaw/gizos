@@ -11,6 +11,8 @@
 extern "C" {
 #endif
 
+#define H2_PAL_IMAGE_SHA256_SIZE 32u
+
 /** STORED is the exact artifact byte stream accepted by begin/write and used
  * for destination verification. It includes storage encoding when present.
  * NATIVE is an optional decoded executable view with its own logical offsets
@@ -57,6 +59,11 @@ typedef struct h2_pal_image_vtable {
   h2_pal_result_t (*read)(void* user, uint32_t partition_id,
                           h2_pal_image_view_t view, uint64_t offset, void* data,
                           size_t len);
+  /** Optional provider-native SHA-256 over [offset, offset + len) of view. */
+  h2_pal_result_t (*sha256)(void* user, uint32_t partition_id,
+                            h2_pal_image_view_t view, uint64_t offset,
+                            uint64_t len,
+                            uint8_t out_digest[H2_PAL_IMAGE_SHA256_SIZE]);
   h2_pal_result_t (*begin)(void* user,
                            const h2_pal_image_write_request_t* request);
   h2_pal_result_t (*write)(void* user, const void* data, size_t len);
@@ -113,6 +120,28 @@ static inline h2_pal_result_t h2_pal_image_read(const h2_pal_image_api_t* api,
   if (api == NULL || api->vtable == NULL || api->vtable->read == NULL)
     return H2_PAL_ERR_UNSUPPORTED;
   return api->vtable->read(api->user, partition_id, view, offset, data, len);
+}
+
+/** Synchronously compute SHA-256 over [offset, offset + len) of the requested
+ * partition view inside the provider (for example, using hardware SHA and
+ * native flash reads). Optional capability: returns H2_PAL_ERR_UNSUPPORTED when
+ * absent so callers may fall back to h2_pal_image_read(). Caller owns
+ * out_digest, which is zeroed on every failure. */
+static inline h2_pal_result_t h2_pal_image_sha256(
+    const h2_pal_image_api_t* api, uint32_t partition_id,
+    h2_pal_image_view_t view, uint64_t offset, uint64_t len,
+    uint8_t out_digest[H2_PAL_IMAGE_SHA256_SIZE]) {
+  if (out_digest == NULL) return H2_PAL_ERR_INVALID_ARG;
+  memset(out_digest, 0, H2_PAL_IMAGE_SHA256_SIZE);
+  if (len > UINT64_MAX - offset ||
+      (view != H2_PAL_IMAGE_VIEW_STORED && view != H2_PAL_IMAGE_VIEW_NATIVE))
+    return H2_PAL_ERR_INVALID_ARG;
+  if (api == NULL || api->vtable == NULL || api->vtable->sha256 == NULL)
+    return H2_PAL_ERR_UNSUPPORTED;
+  h2_pal_result_t rc = api->vtable->sha256(api->user, partition_id, view,
+                                           offset, len, out_digest);
+  if (rc != H2_PAL_OK) memset(out_digest, 0, H2_PAL_IMAGE_SHA256_SIZE);
+  return rc;
 }
 
 static inline h2_pal_result_t h2_pal_image_begin(

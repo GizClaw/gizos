@@ -13,10 +13,12 @@ static void use_firmware_info(void) {
   (void)h2_pal_mem_get_stats(NULL, H2_PAL_MEM_REGION_INTERNAL, &stats);
   h2_pal_image_info_t image = {0};
   h2_pal_image_write_request_t write = {1u, 1u, 1u};
+  uint8_t digest[H2_PAL_IMAGE_SHA256_SIZE] = {0};
   h2_pal_power_boot_request_t boot = {1u, H2_PAL_POWER_BOOT_POLICY_TRIAL};
   h2_pal_power_native_evidence_t evidence = {0};
   h2_pal_power_image_confirmation_t confirmation = {0};
   (void)h2_pal_image_get_info(NULL, 1u, H2_PAL_IMAGE_VIEW_STORED, &image);
+  (void)h2_pal_image_sha256(NULL, 1u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 1u, digest);
   (void)h2_pal_image_begin(NULL, &write);
   (void)h2_pal_power_prepare_next_boot_partition(NULL, &boot, &evidence);
   (void)h2_pal_power_confirm_running_image(NULL, &evidence, &confirmation);
@@ -343,7 +345,56 @@ static void test_webrtc_peer_allocator_contract(void) {
   assert(legacy_peer_creates == 2u);
 }
 
+static unsigned image_sha256_calls;
+static h2_pal_result_t image_sha256_stub(
+    void* user, uint32_t partition_id, h2_pal_image_view_t view,
+    uint64_t offset, uint64_t len,
+    uint8_t out_digest[H2_PAL_IMAGE_SHA256_SIZE]) {
+  assert(partition_id == 2u && view == H2_PAL_IMAGE_VIEW_NATIVE &&
+         offset == 4u && len == 8u);
+  ++image_sha256_calls;
+  memset(out_digest, 0xab, H2_PAL_IMAGE_SHA256_SIZE);
+  return *(const h2_pal_result_t*)user;
+}
+
+static void test_image_sha256_wrapper(void) {
+  h2_pal_result_t result = H2_PAL_OK;
+  const h2_pal_image_vtable_t empty = {0};
+  const h2_pal_image_vtable_t implemented = {.sha256 = image_sha256_stub};
+  h2_pal_image_api_t api = {.user = &result, .vtable = &empty};
+  uint8_t digest[H2_PAL_IMAGE_SHA256_SIZE];
+  const uint8_t zero[H2_PAL_IMAGE_SHA256_SIZE] = {0};
+
+  assert(h2_pal_image_sha256(&api, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 1u,
+                             NULL) == H2_PAL_ERR_INVALID_ARG);
+  memset(digest, 0x5a, sizeof(digest));
+  assert(h2_pal_image_sha256(&api, 2u, (h2_pal_image_view_t)2, 0u, 1u,
+                             digest) == H2_PAL_ERR_INVALID_ARG);
+  assert(memcmp(digest, zero, sizeof(digest)) == 0);
+  memset(digest, 0x5a, sizeof(digest));
+  assert(h2_pal_image_sha256(&api, 2u, H2_PAL_IMAGE_VIEW_NATIVE, UINT64_MAX, 1u,
+                             digest) == H2_PAL_ERR_INVALID_ARG);
+  assert(memcmp(digest, zero, sizeof(digest)) == 0);
+  memset(digest, 0x5a, sizeof(digest));
+  assert(h2_pal_image_sha256(NULL, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 1u,
+                             digest) == H2_PAL_ERR_UNSUPPORTED);
+  assert(memcmp(digest, zero, sizeof(digest)) == 0);
+  memset(digest, 0x5a, sizeof(digest));
+  assert(h2_pal_image_sha256(&api, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 0u, 1u,
+                             digest) == H2_PAL_ERR_UNSUPPORTED);
+  assert(memcmp(digest, zero, sizeof(digest)) == 0 && image_sha256_calls == 0u);
+  api.vtable = &implemented;
+  assert(h2_pal_image_sha256(&api, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 4u, 8u,
+                             digest) == H2_PAL_OK);
+  assert(image_sha256_calls == 1u && digest[0] == 0xabu && digest[31] == 0xabu);
+  result = H2_PAL_ERR_IO;
+  assert(h2_pal_image_sha256(&api, 2u, H2_PAL_IMAGE_VIEW_NATIVE, 4u, 8u,
+                             digest) == H2_PAL_ERR_IO);
+  assert(image_sha256_calls == 2u && memcmp(digest, zero, sizeof(digest)) == 0);
+}
+
 int main(void) {
+  test_image_sha256_wrapper();
   test_ota_wrappers();
   test_emergency_number_wrapper();
   test_call_volume_wrappers();
