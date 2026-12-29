@@ -532,22 +532,26 @@ static int padded_identity(h2_device_boot_policy_t* self,
   if (rc != H2_PAL_OK) return rc;
   uint64_t size = active != NULL ? active->image_size : info.capacity;
   if (size == 0u || size > info.capacity) return H2_PAL_ERR_FORMAT;
-  uint8_t* buffer = h2_pal_mem_alloc(self->config.allocator, 4096u);
-  if (buffer == NULL) return H2_PAL_ERR_NO_MEMORY;
-  uint8_t digest[32];
-  rc = independent.digest.start(independent.digest.user);
-  for (uint64_t offset = 0u; rc == H2_PAL_OK && offset < size;) {
-    size_t take = size - offset > 4096u ? 4096u : (size_t)(size - offset);
-    rc = h2_pal_image_read(self->config.image, self->running_partition_id,
-                           H2_PAL_IMAGE_VIEW_STORED, offset, buffer, take);
+  uint8_t digest[H2_PAL_IMAGE_SHA256_SIZE];
+  rc = h2_pal_image_sha256(self->config.image, self->running_partition_id,
+                           H2_PAL_IMAGE_VIEW_STORED, 0u, size, digest);
+  if (rc == H2_PAL_ERR_UNSUPPORTED) {
+    uint8_t* buffer = h2_pal_mem_alloc(self->config.allocator, 4096u);
+    if (buffer == NULL) return H2_PAL_ERR_NO_MEMORY;
+    rc = independent.digest.start(independent.digest.user);
+    for (uint64_t offset = 0u; rc == H2_PAL_OK && offset < size;) {
+      size_t take = size - offset > 4096u ? 4096u : (size_t)(size - offset);
+      rc = h2_pal_image_read(self->config.image, self->running_partition_id,
+                             H2_PAL_IMAGE_VIEW_STORED, offset, buffer, take);
+      if (rc == H2_PAL_OK)
+        rc = independent.digest.update(independent.digest.user, buffer, take);
+      offset += take;
+    }
     if (rc == H2_PAL_OK)
-      rc = independent.digest.update(independent.digest.user, buffer, take);
-    offset += take;
+      rc = independent.digest.finish(independent.digest.user, digest);
+    independent.digest.abort(independent.digest.user);
+    h2_pal_mem_free(self->config.allocator, buffer);
   }
-  if (rc == H2_PAL_OK)
-    rc = independent.digest.finish(independent.digest.user, digest);
-  independent.digest.abort(independent.digest.user);
-  h2_pal_mem_free(self->config.allocator, buffer);
   if (rc != H2_PAL_OK) return rc;
   memset(out, 0, sizeof(*out));
   h2_loader_sha256_hex(digest, out->image_sha256);

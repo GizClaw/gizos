@@ -8,7 +8,7 @@ typedef struct psa_hash_operation_s {
   int slot;
 } psa_hash_operation_t;
 #define PSA_SUCCESS ((psa_status_t)0)
-#define PSA_ERROR_GENERIC_ERROR ((psa_status_t)-132)
+#define PSA_ERROR_GENERIC_ERROR ((psa_status_t) - 132)
 #define PSA_ALG_SHA_256 ((psa_algorithm_t)0x02000009u)
 #define PSA_HASH_OPERATION_INIT {0}
 psa_status_t psa_crypto_init(void);

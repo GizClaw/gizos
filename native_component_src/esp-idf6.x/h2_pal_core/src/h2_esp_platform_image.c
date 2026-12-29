@@ -135,10 +135,6 @@ static void IRAM_ATTR image_safe_callback(void* context) {
         call->result = H2_PAL_ERR_INVALID_ARG;
         break;
       }
-      if (call->hash_len != 0u && (call->data == NULL || call->len == 0u)) {
-        call->result = H2_PAL_ERR_INVALID_ARG;
-        break;
-      }
       psa_hash_operation_t hash = PSA_HASH_OPERATION_INIT;
       size_t digest_len = 0u;
       psa_status_t status = psa_crypto_init();
@@ -335,7 +331,6 @@ static h2_pal_result_t sha256_image(
   image_call_t* call = image_call_alloc(IMAGE_SHA256, scratch_req);
   if (call == NULL) return H2_PAL_ERR_NO_MEMORY;
   call->request.partition_id = id;
-  call->view = view;
   call->offset = offset;
   call->hash_len = len;
   h2_pal_result_t rc = image_submit(call);

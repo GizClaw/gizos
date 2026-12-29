@@ -478,6 +478,20 @@ int main(void) {
   assert(stored_sha256_calls == 0u);
   h2_loader_deinit(&fast_state.serial_client.loader);
   assert(h2_pal_mutex_destroy(&sync, fast_state.operation_mutex) == H2_PAL_OK);
+
+  h2_device_app_commands_t padded_state = {0};
+  h2_device_app_commands_config_t padded_commands = commands;
+  padded_commands.identity_policy = H2_DEVICE_IDENTITY_PADDED_WINDOW;
+  const unsigned stored_reads_before = stored_reads;
+  assert(h2_device_app_commands_prepare(&padded_state, &fast_config,
+                                        &padded_commands) == H2_PAL_OK);
+  assert(stored_sha256_calls == 1u && stored_reads == stored_reads_before &&
+         digest_yields == yields_before &&
+         padded_state.client_config.active_identity.image_size ==
+             sizeof(image_bytes));
+  h2_loader_deinit(&padded_state.serial_client.loader);
+  assert(h2_pal_mutex_destroy(&sync, padded_state.operation_mutex) ==
+         H2_PAL_OK);
   h2_loader_image_identity_t identity_result;
   memset(&identity_result, 0xa5, sizeof(identity_result));
   assert(h2_device_app_current_identity(

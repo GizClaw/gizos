@@ -123,10 +123,10 @@ static inline h2_pal_result_t h2_pal_image_read(const h2_pal_image_api_t* api,
 }
 
 /** Synchronously compute SHA-256 over [offset, offset + len) of the requested
- * partition view inside the provider (for example, using hardware SHA and
- * native flash reads). Optional capability: returns H2_PAL_ERR_UNSUPPORTED when
- * absent so callers may fall back to h2_pal_image_read(). Caller owns
- * out_digest, which is zeroed on every failure. */
+ * partition view inside the provider. Optional capability: returns
+ * H2_PAL_ERR_UNSUPPORTED when absent so callers may fall back to
+ * h2_pal_image_read(). Caller owns out_digest, which is zeroed on every
+ * failure. */
 static inline h2_pal_result_t h2_pal_image_sha256(
     const h2_pal_image_api_t* api, uint32_t partition_id,
     h2_pal_image_view_t view, uint64_t offset, uint64_t len,
